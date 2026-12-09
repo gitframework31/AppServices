@@ -57,7 +57,10 @@ public actor AppService {
         }
     }
     
-    var attAnswered: Bool = false
+    let attAnswer = ATTAnswerBox()
+    private var isATTRequestInFlight = false
+    private var servicesConfigurationTask: Task<Void, Never>?
+    private var attAnswerApplicationTask: Task<Void, Never>?
     var isConfigured: Bool = false
     var isConfiguredSend: Bool = false
     
@@ -186,7 +189,7 @@ public actor AppService {
             await AttributionManager.shared.configure(config: attributionConfiguration)
         }
         
-        func configureServices(configuration: AppConfigurationProtocol) async -> Bool {
+        func configureServices(configuration: AppConfigurationProtocol) async {
             firebaseManager = await FirebaseService.shared
             sentryManager = SentryService.shared
             
@@ -224,10 +227,8 @@ public actor AppService {
                     }
                 }
             }
-            
-            return true
         }
-        
+
         if verifyTestEnvironment(envVariables: environmentVariables) {
             isConfigured = true
 
@@ -262,26 +263,42 @@ public actor AppService {
             
             self.configuration = configuration
             
-            Task {
+            servicesConfigurationTask = Task {
                 await configureServices(configuration: configuration)
             }
             
             NotificationCenter.default.addObserver(forName:  UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
                 guard let self else { return }
-                Task { await self.initialFlow() }
+                Task { await self.handleActivation() }
             }
             NotificationCenter.default.addObserver(forName:  NSNotification.Name("FCMTokenUpdated"), object: nil, queue: .main) { [weak self] notification in
                 guard let self else { return }
                 Task { await self.handleFCMTokenUpdate(notification) }
             }
             
-            initialFlow()
+            handleActivation()
+        }
+        
+        // The ATT answer is applied here, once per Launch, whether it was accepted before this
+        // start (an early `handleATTPermission`) or comes later.
+        if attAnswerApplicationTask == nil {
+            attAnswerApplicationTask = Task {
+                let answer = await attAnswer.wait()
+                await handleATTAnswered(answer)
+            }
         }
         
         return stream
     }
     
     private var initialFlowStarted = false
+    
+    private func handleActivation() {
+        if configuration?.useDefaultATTRequest == true {
+            Task { await requestATT() }
+        }
+        initialFlow()
+    }
     
     private func initialFlow() {
         guard !initialFlowStarted else {return}
@@ -328,8 +345,6 @@ public actor AppService {
     }
     
     func reconfigure() async {
-        attAnswered = false
-        
         await handleAttributionFinish(isUpdated: false)
         await handleAttributionInstall()
         
@@ -358,7 +373,8 @@ public actor AppService {
     
     private func handleDidBecomeActive() async {
         if self.configuration?.useDefaultATTRequest == true {
-            await requestATT()
+            // Bounded by the 5 s limit in `startATTRequest`.
+            _ = await attAnswer.wait()
         }
         
         await withTaskGroup(of: Void.self) { group in
@@ -415,41 +431,72 @@ public actor AppService {
         return await ATTrackingManager.requestTrackingAuthorization()
     }
     
-    func requestATT() async {
-        let attStatus = ATTrackingManager.trackingAuthorizationStatus
-        guard attStatus == .notDetermined else {
-            await sendATTProperty(answer: attStatus == .authorized)
-            guard attAnswered == false else { return }
-            attAnswered = true
-            await handleATTAnswered(attStatus)
-            return
+    private func requestATT() async {
+        let status = ATTrackingManager.trackingAuthorizationStatus
+        if status != .notDetermined {
+            await sendATTProperty(answer: status == .authorized)
+            // Answered while our request is in flight: the activation can beat the system callback.
+            await proposeATTAnswer(status, from: isATTRequestInFlight ? .statusReread : .determinedStatus)
+        } else if await attAnswer.accepted == nil && isATTRequestInFlight == false {
+            startATTRequest()
         }
-        
-        let timeoutTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 5 * 1_000_000_000)
-            guard let self else { return }
-            await self.performATTTimeoutFallback()
-        }
-        
-        let status = await performATTRequest()
-        
-        timeoutTask.cancel()
-        
-        guard attAnswered == false else { return }
-        attAnswered = true
-        await sendAttEvent(answer: status == .authorized)
-        await handleATTAnswered(status)
     }
     
-    private func performATTTimeoutFallback() async {
-        guard attAnswered == false else { return }
-        attAnswered = true
-        await sendAttEvent(answer: false)
-        let fallbackStatus = ATTrackingManager.trackingAuthorizationStatus
-        await handleATTAnswered(fallbackStatus, error: NSError(domain: "appservices.att.timeout", code: 6456))
+    /// Shows the ATT window. The system does not always deliver the answer through its callback,
+    /// so the status is also re-read every 0.5 s; after 5 s the ATT answer is No answer.
+    private func startATTRequest() {
+        isATTRequestInFlight = true
+        
+        Task {
+            let status = await performATTRequest()
+            await proposeATTAnswer(status, from: .systemCallback)
+        }
+        
+        let pollInterval: UInt64 = 500_000_000   // 0.5 s
+        let pollCount = 10                       // 10 × 0.5 s = the 5 s limit
+        
+        Task {
+            for _ in 1...pollCount {
+                try? await Task.sleep(nanoseconds: pollInterval)
+                guard await attAnswer.accepted == nil else { return }
+                let status = ATTrackingManager.trackingAuthorizationStatus
+                if status != .notDetermined {
+                    await proposeATTAnswer(status, from: .statusReread)
+                    return
+                }
+            }
+            await proposeATTAnswer(.notDetermined, from: .timeout)
+        }
     }
     
-    func handleATTAnswered(_ status: ATTrackingManager.AuthorizationStatus, error: Error? = nil) async {
+    /// The only way an ATT answer gets into the framework, in both modes. What follows an accepted
+    /// answer is done by the task `configureAll` starts.
+    func proposeATTAnswer(_ status: ATTrackingManager.AuthorizationStatus, from source: ATTAnswer.Source) async {
+        if await attAnswer.accept(status, from: source) {
+            isATTRequestInFlight = false
+        }
+    }
+
+    /// Returns once `handleATTAnswered` has run; at once if the framework is not started yet.
+    /// In China that only schedules the delayed restart of the configuration; the restart is not awaited.
+    func waitUntilATTAnswerApplied() async {
+        await attAnswerApplicationTask?.value
+    }
+
+    /// Facebook and the other managers exist only once the services are configured.
+    private func waitUntilServicesConfigured() async {
+        await servicesConfigurationTask?.value
+    }
+
+    private func handleATTAnswered(_ answer: ATTAnswer) async {
+        await waitUntilServicesConfigured()
+        
+        let status = answer.status
+        let error = answer.error
+        // A status determined before the check is not an answer the human has just given.
+        if answer.source != .determinedStatus {
+            await sendAttEvent(answer: status == .authorized)
+        }
         await AppServicesStatus.shared.updateStatus(.completed(error), for: .att_consent)
         if AppEnvironment.isChina {
             await sendConfigurationDelayed(status: [:])
@@ -489,7 +536,6 @@ public actor AppService {
     func reconfigureAfterATT(_ status: ATTrackingManager.AuthorizationStatus, error: Error? = nil) async {
         await sendConfigurationStarted(status: [:])
         await reconfigure()
-        attAnswered = true
         await AppServicesStatus.shared.updateStatus(.completed(error), for: .att_consent)
         await facebookManager?.configureATT(isAuthorized: status == .authorized)
         try? await appsflyerManager?.startAppsflyer()
