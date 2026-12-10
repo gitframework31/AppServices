@@ -61,6 +61,9 @@ public actor AppService {
     private var isATTRequestInFlight = false
     private var servicesConfigurationTask: Task<Void, Never>?
     private var attAnswerApplicationTask: Task<Void, Never>?
+    private var isRemoteConfigLoaded = false
+    private var remoteConfigLoadWaiters: [CheckedContinuation<Void, Never>] = []
+    private var installRequestTask: Task<Void, Never>?
     var isConfigured: Bool = false
     var isConfiguredSend: Bool = false
     
@@ -315,7 +318,7 @@ public actor AppService {
         
         let task = Task {
             await self.handleDidBecomeActive()
-            await self.handleAttributionInstall()
+            self.handleAttributionInstall()
             await self.handleAttributionFinish(isUpdated: false)
             await signForConfigurationFinish()
         }
@@ -346,7 +349,7 @@ public actor AppService {
     
     func reconfigure() async {
         await handleAttributionFinish(isUpdated: false)
-        await handleAttributionInstall()
+        handleAttributionInstall()
         
         await remoteConfigManager?.updateRemoteConfig([:]) { [weak self] in
             guard let self else { return }
@@ -423,6 +426,7 @@ public actor AppService {
                 Task {
                     let error = self.remoteConfigManager?.remoteError
                     await AppServicesStatus.shared.updateStatus(.completed(error), for: .remoteConfig)
+                    self.remoteConfigDidLoad()
                 }
             }
         }
@@ -511,6 +515,18 @@ public actor AppService {
         await servicesConfigurationTask?.value
     }
 
+    /// Also after a failed load. The manager keeps a single load callback: a second `configure` call would replace it.
+    private func remoteConfigDidLoad() {
+        isRemoteConfigLoaded = true
+        remoteConfigLoadWaiters.forEach { $0.resume() }
+        remoteConfigLoadWaiters.removeAll()
+    }
+
+    private func waitUntilRemoteConfigLoaded() async {
+        guard isRemoteConfigLoaded == false else { return }
+        await withCheckedContinuation { remoteConfigLoadWaiters.append($0) }
+    }
+
     private func handleATTAnswered(_ answer: ATTAnswer) async {
         await waitUntilServicesConfigured()
         
@@ -568,7 +584,19 @@ public actor AppService {
 // MARK: Attribution Start
 extension AppService {
     
-    func handleAttributionInstall() async {
+    /// Apart from the launch chain: `.finished`, the timer and AppsFlyer do not wait for the install request.
+    func handleAttributionInstall() {
+        // One at a time, until the request ends: several activations would otherwise send it at once.
+        guard installRequestTask == nil else { return }
+        installRequestTask = Task {
+            _ = await attAnswer.wait()
+            await waitUntilRemoteConfigLoaded()
+            await sendInstallRequest()
+            installRequestTask = nil
+        }
+    }
+    
+    private func sendInstallRequest() async {
         let installPath = "/install-application"
         let purchasePath = "/subscribe"
         let tokensPath = "/tokens"
@@ -601,9 +629,7 @@ extension AppService {
             }
         }
         
-        Task {
-            let _ = await AttributionManager.shared.syncOnAppStart()
-        }
+        let _ = await AttributionManager.shared.syncOnAppStart()
         let error = await AttributionManager.shared.installError
         await AppServicesStatus.shared.updateStatus(.completed(error), for: .attribution)
         await handlePossibleAttributionUpdate()
