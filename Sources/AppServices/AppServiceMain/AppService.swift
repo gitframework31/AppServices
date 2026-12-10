@@ -372,14 +372,16 @@ public actor AppService {
     }
     
     private func handleDidBecomeActive() async {
+        // `configureID` runs once per Launch, so the managers it sets the id on must exist first.
+        await waitUntilServicesConfigured()
+        await configureID()
+        
         if self.configuration?.useDefaultATTRequest == true {
-            // Bounded by the 5 s limit in `startATTRequest`.
             _ = await attAnswer.wait()
         }
         
         await withTaskGroup(of: Void.self) { group in
             group.addTask { [weak self] in
-                await self?.configureID()
                 if await self?.appsflyerManager?.getCustomerUserID() != nil {
                     try? await self?.appsflyerManager?.startAppsflyer()
                 } else {
@@ -426,9 +428,18 @@ public actor AppService {
         }
     }
     
+    /// Check and request share one main-actor turn: the system shows the ATT window only to an active app;
+    /// requested while inactive it returns "not determined" at once and shows nothing.
     @MainActor
-    private func performATTRequest() async -> ATTrackingManager.AuthorizationStatus {
-        return await ATTrackingManager.requestTrackingAuthorization()
+    private func requestATTWindowIfActive(onStatus: @escaping @Sendable (ATTrackingManager.AuthorizationStatus) -> Void) -> Bool {
+        guard isAppActive() else { return false }
+        ATTrackingManager.requestTrackingAuthorization(completionHandler: onStatus)
+        return true
+    }
+    
+    @MainActor
+    private func isAppActive() -> Bool {
+        return UIApplication.shared.applicationState == .active
     }
     
     private func requestATT() async {
@@ -437,19 +448,31 @@ public actor AppService {
             await sendATTProperty(answer: status == .authorized)
             // Answered while our request is in flight: the activation can beat the system callback.
             await proposeATTAnswer(status, from: isATTRequestInFlight ? .statusReread : .determinedStatus)
-        } else if await attAnswer.accepted == nil && isATTRequestInFlight == false {
-            startATTRequest()
+        } else if
+            await isAppActive(),
+            await attAnswer.accepted == nil,
+            isATTRequestInFlight == false   // Last: no suspension until `startATTRequest` sets the flag.
+        {
+            await startATTRequest()
         }
     }
     
-    /// Shows the ATT window. The system does not always deliver the answer through its callback,
+    /// Requests the ATT window. The system does not always deliver the answer through its callback,
     /// so the status is also re-read every 0.5 s; after 5 s the ATT answer is No answer.
-    private func startATTRequest() {
+    private func startATTRequest() async {
         isATTRequestInFlight = true
         
-        Task {
-            let status = await performATTRequest()
-            await proposeATTAnswer(status, from: .systemCallback)
+        let asked = await requestATTWindowIfActive { status in
+            Task { await self.proposeATTAnswer(status, from: .systemCallback) }
+        }
+        guard asked else {
+            // An activation may have been skipped while the flag was set.
+            // Retry if the app is already active.
+            isATTRequestInFlight = false
+            if await isAppActive() {
+                await requestATT()
+            }
+            return
         }
         
         let pollInterval: UInt64 = 500_000_000   // 0.5 s
