@@ -295,6 +295,8 @@ public actor AppService {
     }
     
     private var initialFlowStarted = false
+    private var launchChainTask: Task<Void, Never>?
+    private var isAppsflyerStartAwaitingATTAnswer = false
     
     private func handleActivation() {
         if configuration?.useDefaultATTRequest == true {
@@ -307,44 +309,74 @@ public actor AppService {
         guard !initialFlowStarted else {return}
         initialFlowStarted = true
         
-        Task {
-            await AppEnvironment.isChina ? chineseFlow() : normalFlow()
+        // Claimed here, before the chain's first suspension: a chain scheduled before the ATT answer
+        // would otherwise find the flag already cleared when it gets to AppsFlyer.
+        let startsAppsflyer = claimAppsflyerStart()
+        launchChainTask = Task {
+            await AppEnvironment.isChina ? chineseFlow(startsAppsflyer: startsAppsflyer) : normalFlow(startsAppsflyer: startsAppsflyer)
         }
     }
     
-    private func normalFlow() async {
+    /// A chain that gets `false` skips AppsFlyer: the chain waiting for the ATT answer starts it
+    /// and clears the flag once it has the answer.
+    private func claimAppsflyerStart() -> Bool {
+        guard configuration?.useDefaultATTRequest == true else { return true }
+        guard isAppsflyerStartAwaitingATTAnswer == false else { return false }
+        isAppsflyerStartAwaitingATTAnswer = true
+        return true
+    }
+    
+    private func normalFlow(startsAppsflyer: Bool) async {
         print("[AppServices] \(Date()) init started...")
-        let timeoutDuration: TimeInterval = 6.0
         
-        let task = Task {
-            await self.handleDidBecomeActive()
-            self.handleAttributionInstall()
-            await self.handleAttributionFinish(isUpdated: false)
-            await signForConfigurationFinish()
-        }
+        await configureID()
         
-        let timedOut = await withTaskCancellationHandler {
-            do {
-                try await Task.sleep(nanoseconds: UInt64(timeoutDuration * 1_000_000_000))
-                task.cancel()
-                return true
-            } catch {
-                return false
+        if configuration?.appSettings.isFirstLaunch == true {
+            if startsAppsflyer {
+                await startAppsflyerAndCheckReconfig()
             }
-        } onCancel: {
-            task.cancel()
+            // On a First launch `.finished` comes only after the ATT answer, in both modes.
+            _ = await attAnswer.wait()
+        } else if startsAppsflyer {
+            // On a Repeat launch `.finished` waits neither for the ATT answer nor for AppsFlyer.
+            Task {
+                await startAppsflyerAndCheckReconfig()
+                // Recheck attribution because the launch chain does not wait for this start.
+                await handleAttributionFinish(isUpdated: true)
+            }
         }
         
-        if timedOut {
-            print("[AppServices] \(Date()) ⏱️ init timeout after \(timeoutDuration) seconds")
-            await signForConfigurationFinish()
-        } else {
+        handleAttributionInstall()
+        await handleAttributionFinish(isUpdated: false)
+        await signForConfigurationFinish()
+        
+        // A chain the configuration timer has outrun is cancelled; the timer prints its own line.
+        if Task.isCancelled == false {
             print("[AppServices] \(Date()) ⏱️ init finished...")
         }
     }
     
-    private func chineseFlow() async {
-        await handleDidBecomeActive()
+    private func chineseFlow(startsAppsflyer: Bool) async {
+        await configureID()
+        if startsAppsflyer {
+            await startAppsflyerAndCheckReconfig()
+        }
+    }
+    
+    /// Runs from the ATT answer for `configurationTimeout` seconds; outside China only, where
+    /// `handleATTAnswered` starts it. If the launch chain has not sent `.finished` by then, the timer does.
+    /// Cancelling the chain only cuts its wait for conversion data short: it still runs to its end.
+    private func startConfigurationTimer() {
+        // No configuration on the test-environment path: it sends `.finished` itself.
+        guard let timeout = configuration?.configurationTimeout, isConfiguredSend == false else { return }
+        
+        Task {
+            try? await Task.sleep(nanoseconds: UInt64(timeout) * 1_000_000_000)
+            guard isConfiguredSend == false else { return }
+            launchChainTask?.cancel()
+            print("[AppServices] \(Date()) ⏱️ init timeout after \(timeout) seconds")
+            await signForConfigurationFinish()
+        }
     }
     
     func reconfigure() async {
@@ -374,13 +406,10 @@ public actor AppService {
         }
     }
     
-    private func handleDidBecomeActive() async {
-        // `configureID` runs once per Launch, so the managers it sets the id on must exist first.
-        await waitUntilServicesConfigured()
-        await configureID()
-        
+    private func startAppsflyerAndCheckReconfig() async {
         if self.configuration?.useDefaultATTRequest == true {
             _ = await attAnswer.wait()
+            isAppsflyerStartAwaitingATTAnswer = false
         }
         
         await withTaskGroup(of: Void.self) { group in
@@ -398,6 +427,8 @@ public actor AppService {
     }
     
     private func configureID() async {
+        await waitUntilServicesConfigured()
+        
         let savedIDFV = await AttributionManager.shared.installResultData?.idfv
         let uuid = await AttributionManager.shared.savedUserUUID
         let uniqueId = await AttributionManager.shared.uniqueUserID
@@ -568,6 +599,7 @@ public actor AppService {
             }
         } else {
             await sendConfigurationStarted(status: [:])
+            startConfigurationTimer()
             await facebookManager?.configureATT(isAuthorized: status == .authorized)
         }
     }
