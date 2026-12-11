@@ -373,18 +373,18 @@ public actor AppService {
         }
     }
     
-    /// Runs from the ATT answer for `configurationTimeout` seconds, unless `.finished` is already sent by then;
-    /// `handleATTAnswered` does not start it on a First launch in China. If the launch chain has not sent
-    /// `.finished` when it expires, the timer does.
-    /// Cancelling the chain only cuts its wait for conversion data short: it still runs to its end.
-    private func startConfigurationTimer() {
+    /// Sends `.finished` after `configurationTimeout` seconds, unless it is already sent by then.
+    /// `cancelsLaunchChain`: also cuts short the chain's wait for conversion data, where it has one; the chain runs on.
+    private func startConfigurationTimer(cancelsLaunchChain: Bool = true) {
         // No configuration on the test-environment path: it sends `.finished` itself.
         guard let timeout = configuration?.configurationTimeout, isConfiguredSend == false else { return }
         
         Task {
             try? await Task.sleep(nanoseconds: UInt64(timeout) * 1_000_000_000)
             guard isConfiguredSend == false else { return }
-            launchChainTask?.cancel()
+            if cancelsLaunchChain {
+                launchChainTask?.cancel()
+            }
             print("[AppServices] \(Date()) ⏱️ init timeout after \(timeout) seconds")
             await signForConfigurationFinish()
         }
@@ -639,9 +639,13 @@ public actor AppService {
         // Before `reconfigure`: its read of attribution waits for the conversion data of the AppsFlyer start this opens.
         chinaDelayDidEnd()
         await sendConfigurationStarted(status: [:])
+        // From the restart, not from the ATT answer: the delay of up to 6 s would use the timeout up.
+        // The timer must not cancel the chain's AppsFlyer start.
+        startConfigurationTimer(cancelsLaunchChain: false)
+        // Before `reconfigure`: the flags do not wait for its read of attribution.
+        await facebookManager?.configureATT(isAuthorized: status == .authorized)
         await reconfigure()
         await AppServicesStatus.shared.updateStatus(.completed(error), for: .att_consent)
-        await facebookManager?.configureATT(isAuthorized: status == .authorized)
     }
 }
 
