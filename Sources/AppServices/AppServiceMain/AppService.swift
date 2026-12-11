@@ -63,6 +63,8 @@ public actor AppService {
     private var attAnswerApplicationTask: Task<Void, Never>?
     private var isRemoteConfigLoaded = false
     private var remoteConfigLoadWaiters: [CheckedContinuation<Void, Never>] = []
+    private var isAttributionRead = false
+    private var attributionReadWaiters: [CheckedContinuation<Void, Never>] = []
     private var installRequestTask: Task<Void, Never>?
     var isConfigured: Bool = false
     var isConfiguredSend: Bool = false
@@ -317,10 +319,9 @@ public actor AppService {
         }
     }
     
-    /// A chain that gets `false` skips AppsFlyer: the chain waiting for the ATT answer starts it
+    /// A chain that gets `false` skips AppsFlyer: the start claimed earlier still waits for the ATT answer
     /// and clears the flag once it has the answer.
     private func claimAppsflyerStart() -> Bool {
-        guard configuration?.useDefaultATTRequest == true else { return true }
         guard isAppsflyerStartAwaitingATTAnswer == false else { return false }
         isAppsflyerStartAwaitingATTAnswer = true
         return true
@@ -331,19 +332,17 @@ public actor AppService {
         
         await configureID()
         
-        if configuration?.appSettings.isFirstLaunch == true {
-            if startsAppsflyer {
-                await startAppsflyerAndCheckReconfig()
-            }
-            // On a First launch `.finished` comes only after the ATT answer, in both modes.
-            _ = await attAnswer.wait()
-        } else if startsAppsflyer {
-            // On a Repeat launch `.finished` waits neither for the ATT answer nor for AppsFlyer.
+        if startsAppsflyer {
+            // Neither `.finished` nor the install request waits for the AppsFlyer start.
             Task {
                 await startAppsflyerAndCheckReconfig()
                 // Recheck attribution because the launch chain does not wait for this start.
-                await handleAttributionFinish(isUpdated: true)
+                await handlePossibleAttributionUpdate()
             }
+        }
+        if configuration?.appSettings.isFirstLaunch == true {
+            // On a First launch `.finished` comes only after the ATT answer, in both modes.
+            _ = await attAnswer.wait()
         }
         
         handleAttributionInstall()
@@ -407,10 +406,8 @@ public actor AppService {
     }
     
     private func startAppsflyerAndCheckReconfig() async {
-        if self.configuration?.useDefaultATTRequest == true {
-            _ = await attAnswer.wait()
-            isAppsflyerStartAwaitingATTAnswer = false
-        }
+        _ = await attAnswer.wait()
+        isAppsflyerStartAwaitingATTAnswer = false
         
         await withTaskGroup(of: Void.self) { group in
             group.addTask { [weak self] in
@@ -558,6 +555,19 @@ public actor AppService {
         await withCheckedContinuation { remoteConfigLoadWaiters.append($0) }
     }
 
+    private func attributionDidRead() {
+        isAttributionRead = true
+        attributionReadWaiters.forEach { $0.resume() }
+        attributionReadWaiters.removeAll()
+    }
+
+    /// Returns once a read of attribution with `isUpdated: false` has run to its end; at once after that.
+    /// A read that ends with `.noInternet` (China, First launch) does not count: the wait lasts until the retry reads.
+    private func waitUntilAttributionRead() async {
+        guard isAttributionRead == false else { return }
+        await withCheckedContinuation { attributionReadWaiters.append($0) }
+    }
+
     private func handleATTAnswered(_ answer: ATTAnswer) async {
         await waitUntilServicesConfigured()
         
@@ -690,6 +700,8 @@ extension AppService {
         let currentUserInfo = getUserInfo()
         
         if currentUserInfo == nil || currentUserInfo?.userSource != result.network {
+            // Taken at the write: a non-organic value written after `.finished` needs `.updated`; an earlier one the Host app reads on `.finished`.
+            let reportsUpdate = isConfiguredSend
             setUserInfo(UserInfo(userSource: result.network, attrInfo: result.userAttribution))
             if result.network == .organic {
                 await sendUserAttribution(userAttribution: attributionDict, status: [:])
@@ -703,9 +715,11 @@ extension AppService {
             } else {
                 if isUpdated {
                     await sendUserAttributionUpdate(userAttribution: attributionDict)
-                    emit(.updated(attributionDict))
                 } else {
                     await sendUserAttribution(userAttribution: attributionDict, status: [:])
+                }
+                if reportsUpdate {
+                    emit(.updated(attributionDict))
                 }
                 
                 await remoteConfigManager?.updateRemoteConfig(attributionDict) { [weak self] in
@@ -720,6 +734,10 @@ extension AppService {
                 let error = remoteConfigManager?.remoteError
                 await AppServicesStatus.shared.updateStatus(.completed(error), for: .remoteConfig)
             }
+        }
+        
+        if isUpdated == false {
+            attributionDidRead()
         }
     }
     
@@ -764,8 +782,10 @@ extension AppService {
 
 // MARK: Attrubution Update
 extension AppService {
+    /// After the first read of attribution, so `.updated` does not come before it.
     func handlePossibleAttributionUpdate() async {
         Task {
+            await waitUntilAttributionRead()
             await handleAttributionFinish(isUpdated: true)
         }
     }
