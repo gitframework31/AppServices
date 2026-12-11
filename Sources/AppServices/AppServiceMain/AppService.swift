@@ -65,6 +65,8 @@ public actor AppService {
     private var remoteConfigLoadWaiters: [CheckedContinuation<Void, Never>] = []
     private var isAttributionRead = false
     private var attributionReadWaiters: [CheckedContinuation<Void, Never>] = []
+    private var isChinaDelayOver = false
+    private var chinaDelayWaiters: [CheckedContinuation<Void, Never>] = []
     private var installRequestTask: Task<Void, Never>?
     var isConfigured: Bool = false
     var isConfiguredSend: Bool = false
@@ -298,7 +300,7 @@ public actor AppService {
     
     private var initialFlowStarted = false
     private var launchChainTask: Task<Void, Never>?
-    private var isAppsflyerStartAwaitingATTAnswer = false
+    private var isAppsflyerStartPending = false
     
     private func handleActivation() {
         if configuration?.useDefaultATTRequest == true {
@@ -315,15 +317,23 @@ public actor AppService {
         // would otherwise find the flag already cleared when it gets to AppsFlyer.
         let startsAppsflyer = claimAppsflyerStart()
         launchChainTask = Task {
-            await AppEnvironment.isChina ? chineseFlow(startsAppsflyer: startsAppsflyer) : normalFlow(startsAppsflyer: startsAppsflyer)
+            await isFirstLaunchInChina() ? chineseFlow(startsAppsflyer: startsAppsflyer) : normalFlow(startsAppsflyer: startsAppsflyer)
         }
     }
     
-    /// A chain that gets `false` skips AppsFlyer: the start claimed earlier still waits for the ATT answer
-    /// and clears the flag once it has the answer.
+    /// Only a First launch meets the system network prompt in China; a Repeat launch there takes the same path as elsewhere.
+    private func isFirstLaunchInChina() async -> Bool {
+        guard AppEnvironment.isChina else { return false }
+        // The services configuration sets the launch count that `isFirstLaunch` reads.
+        await waitUntilServicesConfigured()
+        return configuration?.appSettings.isFirstLaunch == true
+    }
+    
+    /// A chain that gets `false` skips AppsFlyer: the start claimed earlier is still waiting
+    /// and clears the flag when its wait ends.
     private func claimAppsflyerStart() -> Bool {
-        guard isAppsflyerStartAwaitingATTAnswer == false else { return false }
-        isAppsflyerStartAwaitingATTAnswer = true
+        guard isAppsflyerStartPending == false else { return false }
+        isAppsflyerStartPending = true
         return true
     }
     
@@ -355,6 +365,7 @@ public actor AppService {
         }
     }
     
+    /// A First launch in China. `.finished` comes from the restart that `handleATTAnswered` schedules.
     private func chineseFlow(startsAppsflyer: Bool) async {
         await configureID()
         if startsAppsflyer {
@@ -362,8 +373,9 @@ public actor AppService {
         }
     }
     
-    /// Runs from the ATT answer for `configurationTimeout` seconds; outside China only, where
-    /// `handleATTAnswered` starts it. If the launch chain has not sent `.finished` by then, the timer does.
+    /// Runs from the ATT answer for `configurationTimeout` seconds, unless `.finished` is already sent by then;
+    /// `handleATTAnswered` does not start it on a First launch in China. If the launch chain has not sent
+    /// `.finished` when it expires, the timer does.
     /// Cancelling the chain only cuts its wait for conversion data short: it still runs to its end.
     private func startConfigurationTimer() {
         // No configuration on the test-environment path: it sends `.finished` itself.
@@ -407,7 +419,11 @@ public actor AppService {
     
     private func startAppsflyerAndCheckReconfig() async {
         _ = await attAnswer.wait()
-        isAppsflyerStartAwaitingATTAnswer = false
+        if await isFirstLaunchInChina() {
+            // No start before the restart; once the restart has begun, this returns at once.
+            await waitUntilChinaDelayOver()
+        }
+        isAppsflyerStartPending = false
         
         await withTaskGroup(of: Void.self) { group in
             group.addTask { [weak self] in
@@ -533,7 +549,7 @@ public actor AppService {
     }
 
     /// Returns once `handleATTAnswered` has run; at once if the framework is not started yet.
-    /// In China that only schedules the delayed restart of the configuration; the restart is not awaited.
+    /// On a First launch in China that only schedules the delayed restart of the configuration; the restart is not awaited.
     func waitUntilATTAnswerApplied() async {
         await attAnswerApplicationTask?.value
     }
@@ -553,6 +569,19 @@ public actor AppService {
     private func waitUntilRemoteConfigLoaded() async {
         guard isRemoteConfigLoaded == false else { return }
         await withCheckedContinuation { remoteConfigLoadWaiters.append($0) }
+    }
+
+    private func chinaDelayDidEnd() {
+        isChinaDelayOver = true
+        chinaDelayWaiters.forEach { $0.resume() }
+        chinaDelayWaiters.removeAll()
+    }
+
+    /// Returns once `reconfigureAfterATT` has begun: the delay that `handleATTAnswered` schedules is over.
+    /// Only for a First launch in China: on any other Launch nothing ends this wait.
+    private func waitUntilChinaDelayOver() async {
+        guard isChinaDelayOver == false else { return }
+        await withCheckedContinuation { chinaDelayWaiters.append($0) }
     }
 
     private func attributionDidRead() {
@@ -578,10 +607,8 @@ public actor AppService {
             await sendAttEvent(answer: status == .authorized)
         }
         await AppServicesStatus.shared.updateStatus(.completed(error), for: .att_consent)
-        if AppEnvironment.isChina {
+        if await isFirstLaunchInChina() {
             await sendConfigurationDelayed(status: [:])
-            
-            var isReconfigured = false
             
             networkMonitor.monitorInternetChanges { isConnected in
                 print("[AppServices] 🌐 Network is connected:", isConnected)
@@ -589,20 +616,12 @@ public actor AppService {
                     return
                 }
                 
-                guard isReconfigured == false else {
-                    return
-                }
-                isReconfigured = true
                 Task{
                     await self.reconfigureAfterATT(status, error: error)
                 }
             }
             
             DispatchQueue.global().asyncAfter(deadline: .now() + 6) { [weak self] in
-                guard isReconfigured == false else {
-                    return
-                }
-                isReconfigured = true
                 Task {
                     await self?.reconfigureAfterATT(status, error: error)
                 }
@@ -615,11 +634,14 @@ public actor AppService {
     }
     
     func reconfigureAfterATT(_ status: ATTrackingManager.AuthorizationStatus, error: Error? = nil) async {
+        // The 6 s limit and every "connected" report of the network monitor call this: the first call restarts.
+        guard isChinaDelayOver == false else { return }
+        // Before `reconfigure`: its read of attribution waits for the conversion data of the AppsFlyer start this opens.
+        chinaDelayDidEnd()
         await sendConfigurationStarted(status: [:])
         await reconfigure()
         await AppServicesStatus.shared.updateStatus(.completed(error), for: .att_consent)
         await facebookManager?.configureATT(isAuthorized: status == .authorized)
-        try? await appsflyerManager?.startAppsflyer()
     }
 }
 
