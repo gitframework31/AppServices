@@ -72,6 +72,7 @@ public actor AppfslyerManager: NSObject {
     private var isCollbackReceived = false
     public var deeplinkError: Error? = nil
     private var storedConversionInfo: AppfslyerConversionInfo?
+    private let onConversionDataReceived: @Sendable () async -> Void
     
     private func setContinuation(_ continuation: ConversionDataContinuation) {
         self.conversionDataContinuation = continuation
@@ -95,7 +96,9 @@ public actor AppfslyerManager: NSObject {
         conversionDataContinuation = nil
     }
     
-    public init(config: AppsflyerConfigurationData) {
+    /// `onConversionDataReceived` runs at the end of every successful conversion data callback.
+    public init(config: AppsflyerConfigurationData, onConversionDataReceived: @escaping @Sendable () async -> Void = {}) {
+        self.onConversionDataReceived = onConversionDataReceived
         super.init()
         AppsFlyerLib.shared().appsFlyerDevKey = config.appsFlyerDevKey
         AppsFlyerLib.shared().appleAppID = config.appleAppID
@@ -223,6 +226,7 @@ extension AppfslyerManager: AppsFlyerLibDelegate {
             await self.setDeeplinkResult(deepLinkInfo)
             await self.markConversionDataReceived()
             await updateContinuation(appsflyerConversionInfo)
+            await onConversionDataReceived()
         }
     }
     
