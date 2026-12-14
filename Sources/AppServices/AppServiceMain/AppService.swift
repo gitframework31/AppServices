@@ -302,8 +302,10 @@ public actor AppService {
     }
     
     private var initialFlowStarted = false
-    private var launchChainTask: Task<Void, Never>?
     private var isAppsflyerStartPending = false
+    private var firstReadTask: Task<Void, Never>?
+    private var conversionDataWaitTask: Task<Void, Never>?
+    private var hasConfigurationTimedOut = false
     
     private func handleActivation() {
         if configuration?.useDefaultATTRequest == true {
@@ -319,7 +321,7 @@ public actor AppService {
         // Claimed here, before the chain's first suspension: a chain scheduled before the ATT answer
         // would otherwise find the flag already cleared when it gets to AppsFlyer.
         let startsAppsflyer = claimAppsflyerStart()
-        launchChainTask = Task {
+        Task {
             await isFirstLaunchInChina() ? chineseFlow(startsAppsflyer: startsAppsflyer) : normalFlow(startsAppsflyer: startsAppsflyer)
         }
     }
@@ -342,6 +344,7 @@ public actor AppService {
     
     private func normalFlow(startsAppsflyer: Bool) async {
         print("[AppServices] \(Date()) init started...")
+        let hadTimedOut = hasConfigurationTimedOut
         
         await configureID()
         
@@ -359,11 +362,11 @@ public actor AppService {
         }
         
         handleAttributionInstall()
-        await handleAttributionFinish(isUpdated: false)
+        await firstRead()
         await signForConfigurationFinish()
         
-        // A chain the configuration timer has outrun is cancelled; the timer prints its own line.
-        if Task.isCancelled == false {
+        // The pass during which the configuration timed out has the timer's line instead.
+        if hasConfigurationTimedOut == hadTimedOut {
             print("[AppServices] \(Date()) ⏱️ init finished...")
         }
     }
@@ -376,25 +379,35 @@ public actor AppService {
         }
     }
     
-    /// Sends `.finished` after `configurationTimeout` seconds, unless it is already sent by then.
-    /// `cancelsLaunchChain`: also cuts short the chain's wait for conversion data, where it has one; the chain runs on.
-    private func startConfigurationTimer(cancelsLaunchChain: Bool = true) {
+    /// Timeout cancels only the wait for conversion data.
+    /// The First read must complete before `.finished`.
+    private func startConfigurationTimer() {
         // No configuration on the test-environment path: it sends `.finished` itself.
         guard let timeout = configuration?.configurationTimeout, isConfiguredSend == false else { return }
         
         Task {
             try? await Task.sleep(nanoseconds: UInt64(timeout) * 1_000_000_000)
             guard isConfiguredSend == false else { return }
-            if cancelsLaunchChain {
-                launchChainTask?.cancel()
-            }
+            // No suspension between the two: the wait is either refused by the flag or cancelled here.
+            hasConfigurationTimedOut = true
+            conversionDataWaitTask?.cancel()
             print("[AppServices] \(Date()) ⏱️ init timeout after \(timeout) seconds")
+            await firstRead()
             await signForConfigurationFinish()
         }
     }
     
+    /// Shares one First read per attempt. A `.noInternet` result leaves UserInfo unchanged.
+    private func firstRead() async {
+        // Store the task before suspending to prevent duplicate First reads.
+        if firstReadTask == nil {
+            firstReadTask = Task { await handleAttributionFinish(isUpdated: false) }
+        }
+        await firstReadTask?.value
+    }
+    
     func reconfigure() async {
-        await handleAttributionFinish(isUpdated: false)
+        await firstRead()
         handleAttributionInstall()
         
         await remoteConfigManager?.updateRemoteConfig([:]) { [weak self] in
@@ -416,6 +429,8 @@ public actor AppService {
     private func checkIfReconfigNeeded() async {
         if shouldReconfigure && handledNoInternetAlert {
             shouldReconfigure = false
+            // A new attempt: the restart after `.noInternet` reads anew.
+            firstReadTask = nil
             await reconfigure()
         }
     }
@@ -643,8 +658,7 @@ public actor AppService {
         chinaDelayDidEnd()
         await sendConfigurationStarted(status: [:])
         // From the restart, not from the ATT answer: the delay of up to 6 s would use the timeout up.
-        // The timer must not cancel the chain's AppsFlyer start.
-        startConfigurationTimer(cancelsLaunchChain: false)
+        startConfigurationTimer()
         // Before `reconfigure`: the flags do not wait for its read of attribution.
         await facebookManager?.configureATT(isAuthorized: status == .authorized)
         await reconfigure()
@@ -719,6 +733,10 @@ extension AppService {
             return
         }
         
+        if isUpdated == false {
+            await waitForConversionDataUntilTimer()
+        }
+        
         let result = await getAttributionResult()
         
         var attributionDict: [String: String] = ["network": result.network.rawValue]
@@ -770,15 +788,23 @@ extension AppService {
         }
     }
     
-    func getAttributionResult() async -> (network: UserNetworkSource, userAttribution: [String: String]) {
-        let isFirstLaunch = configuration?.appSettings.isFirstLaunch == true
-        let deepLinkResult: [String: String]
-        
-        if isFirstLaunch {
-            deepLinkResult = await appsflyerManager?.waitForConversionDataOnFirstLaunch(timeout: 7.0) ?? [:]
-        } else {
-            deepLinkResult = await appsflyerManager?.getDeeplinkResult() ?? [:]
+    /// On First launch, waits for AppsFlyer success, failure, or configuration timeout.
+    private func waitForConversionDataUntilTimer() async {
+        guard configuration?.appSettings.isFirstLaunch == true,
+              hasConfigurationTimedOut == false, isConfiguredSend == false else { return }
+        // Poll without a separate timeout so the configuration timer remains the only limit.
+        let wait = Task {
+            while Task.isCancelled == false, await appsflyerManager?.hasConversionDataBeenReceived() == false {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
         }
+        conversionDataWaitTask = wait
+        await wait.value
+        conversionDataWaitTask = nil
+    }
+    
+    func getAttributionResult() async -> (network: UserNetworkSource, userAttribution: [String: String]) {
+        let deepLinkResult = await appsflyerManager?.getDeeplinkResult() ?? [:]
 
         let asaResult = await AttributionManager.shared.installResultData
         
