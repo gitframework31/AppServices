@@ -352,8 +352,6 @@ public actor AppService {
             // Neither `.finished` nor the install request waits for the AppsFlyer start.
             Task {
                 await startAppsflyerAndCheckReconfig()
-                // Recheck attribution because the launch chain does not wait for this start.
-                await handlePossibleAttributionUpdate()
             }
         }
         if configuration?.appSettings.isFirstLaunch == true {
@@ -671,7 +669,7 @@ extension AppService {
     
     /// Apart from the launch chain: `.finished`, the timer and AppsFlyer do not wait for the install request.
     func handleAttributionInstall() {
-        // One at a time, until the request ends: several activations would otherwise send it at once.
+        // Keep the task active until the send of a saved purchase ends to prevent duplicate requests.
         guard installRequestTask == nil else { return }
         installRequestTask = Task {
             _ = await attAnswer.wait()
@@ -714,10 +712,10 @@ extension AppService {
             }
         }
         
-        let _ = await AttributionManager.shared.syncOnAppStart()
-        let error = await AttributionManager.shared.installError
-        await AppServicesStatus.shared.updateStatus(.completed(error), for: .attribution)
-        await handlePossibleAttributionUpdate()
+        _ = await AttributionManager.shared.syncOnAppStart { error in
+            await AppServicesStatus.shared.updateStatus(.completed(error), for: .attribution)
+            await self.handlePossibleAttributionUpdate()
+        }
     }
 }
 

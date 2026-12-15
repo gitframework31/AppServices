@@ -81,9 +81,8 @@ public actor AttributionManager {
     }
     
     fileprivate func sendInstallData(_ data: AttributionInstallRequestModel, authToken: AttributionServerToken) async -> AttributionManagerResult? {
-        let result = await serverProcessor?.sendInstallAnalytics(parameters: data, authToken: authorizationToken, isBackgroundSession: false)// wait for timeout in case of no internet
-        let response = await handleSendInstallResponse(result?.dict, error: result?.error, parameters: data)
-        return response
+        let result = await serverProcessor?.sendInstallAnalytics(parameters: data, authToken: authorizationToken, isBackgroundSession: false)
+        return handleSendInstallResponse(result?.dict, error: result?.error, parameters: data)
     }
     
     fileprivate func checkAndSendPurchase(_ details: AttributionPurchaseModel) async {
@@ -95,15 +94,6 @@ public actor AttributionManager {
         }
         
         await formAndSendPurchase(userId: userId, details: details)
-    }
-    
-    fileprivate func checkAndSendSavedPurchase(userId: String) async {
-        let savedDataOrNil = udProcessor.getPurchaseData()
-        guard let savedData = savedDataOrNil else{
-            return
-        }
-
-        await formAndSendPurchase(userId: userId, details: savedData)
     }
     
     fileprivate func formAndSendPurchase(userId: String, details: AttributionPurchaseModel) async {
@@ -137,7 +127,7 @@ public actor AttributionManager {
     }
     
     fileprivate func handleSendInstallResponse(_ response: [String: String]?, error: Error?,
-                                               parameters: AttributionInstallRequestModel) async -> AttributionManagerResult? {
+                                               parameters: AttributionInstallRequestModel) -> AttributionManagerResult? {
         guard error == nil else {
             self.installError = error
             udProcessor.saveInstallData(parameters)
@@ -169,7 +159,6 @@ public actor AttributionManager {
         udProcessor.saveInstallResult(attrResult)
         udProcessor.saveServerUserID(uuid)
         udProcessor.deleteSavedInstallData()
-        await checkAndSendSavedPurchase(userId: uuid)
         
         return attrResult
     }
@@ -270,25 +259,37 @@ extension AttributionManager: AttributionManagerProtocol {
     }
     
     public func syncOnAppStart() async -> AttributionManagerResult? {
+        await syncOnAppStart(onInstallCompleted: { _ in })
+    }
+    
+    /// Calls `onInstallCompleted` once on every path, before a saved purchase is sent, so the attribution update does not wait for it.
+    package func syncOnAppStart(onInstallCompleted: @Sendable (Error?) async -> Void) async -> AttributionManagerResult? {
         guard validateToken(authorizationToken) else {
-            assertionFailure("AttributionManager error: Auth token not found")
+            await onInstallCompleted(installError)
             return nil
         }
         
-        guard let userID = validateInstallAttributed() else {
-            
+        var installResult: AttributionManagerResult? = nil
+        var userID = validateInstallAttributed()
+        if userID == nil {
             let installData: AttributionInstallRequestModel
             if let savedInstallData = udProcessor.getInstallData() {
                 installData = savedInstallData
             } else {
                 installData = await collectInstallData()
             }
-            let data = await sendInstallData(installData, authToken: authorizationToken)
-            return data
+            installResult = await sendInstallData(installData, authToken: authorizationToken)
+            userID = installResult?.userUUID
         }
         
-        await checkAndSendSavedPurchase(userId: userID)
-        return nil
+        // Read before the callback: a concurrent purchase can clear the saved purchase during it.
+        let savedPurchase = udProcessor.getPurchaseData()
+        await onInstallCompleted(installError)
+        
+        if let userID, let savedPurchase {
+            await formAndSendPurchase(userId: userID, details: savedPurchase)
+        }
+        return installResult
     }
     
     public func syncPurchase(data: AttributionPurchaseModel) async {
