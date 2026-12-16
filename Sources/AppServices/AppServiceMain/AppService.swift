@@ -158,7 +158,7 @@ public actor AppService {
             await AppServicesStatus.shared.updateStatus(.completed(error), for: .subscription)
         }
         
-        // Conversion data can come when no read of attribution is waiting for them, so each arrival starts a Repeat read.
+        // Conversion data can come when no read of attribution is waiting for them, so each successful arrival starts a Repeat read.
         appsflyerManager = AppfslyerManager(config: configuration.appsflyerConfig) { [weak self] in
             await self?.handlePossibleAttributionUpdate()
         }
