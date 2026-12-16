@@ -304,6 +304,7 @@ public actor AppService {
     private var initialFlowStarted = false
     private var isAppsflyerStartPending = false
     private var firstReadTask: Task<Void, Never>?
+    private var repeatReadTask: Task<Void, Never>?
     private var conversionDataWaitTask: Task<Void, Never>?
     private var hasConfigurationTimedOut = false
     
@@ -836,8 +837,11 @@ extension AppService {
 // MARK: Attrubution Update
 extension AppService {
     /// After the first read of attribution, so `.updated` does not come before it.
-    func handlePossibleAttributionUpdate() async {
-        Task {
+    /// One Repeat read at a time: an older read would otherwise write over a newer one or send its `.updated` after it.
+    func handlePossibleAttributionUpdate() {
+        let previous = repeatReadTask
+        repeatReadTask = Task {
+            await previous?.value
             await waitUntilAttributionRead()
             await handleAttributionFinish(isUpdated: true)
         }
