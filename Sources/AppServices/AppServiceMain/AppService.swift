@@ -71,6 +71,7 @@ public actor AppService {
     private var isChinaDelayOver = false
     private var chinaDelayWaiters: [CheckedContinuation<Void, Never>] = []
     private var installRequestTask: Task<Void, Never>?
+    private var hasInstallRequestEnded = false
     var isConfigured: Bool = false
     var isConfiguredSend: Bool = false
     
@@ -363,6 +364,7 @@ public actor AppService {
             _ = await attAnswer.wait()
         }
         
+        // Schedule the install request first because the First read may wait for it.
         handleAttributionInstall()
         await firstRead()
         await waitForRemoteConfigUpdateOfFirstRead()
@@ -382,7 +384,7 @@ public actor AppService {
         }
     }
     
-    /// Timeout ends the First read's waits (conversion data, Remote Config load) and the wait for its Remote Config update.
+    /// Timeout ends the First read's wait and the wait for its Remote Config update.
     /// The First read still completes before `.finished`.
     private func startConfigurationTimer() {
         // No configuration on the test-environment path: it sends `.finished` itself.
@@ -587,15 +589,41 @@ public actor AppService {
         isRemoteConfigLoaded = true
         remoteConfigLoadWaiters.forEach { $0.resume() }
         remoteConfigLoadWaiters.removeAll()
-        // AppsFlyer has already answered: the First read goes now, not at its next poll, which can be the timer.
-        if let wait = firstReadWaitTask, await appsflyerManager?.hasConversionDataBeenReceived() == true {
+        await endFirstReadWaitIfReady()
+    }
+
+    /// Not the end of `installRequestTask`, which can last until a saved purchase is sent.
+    /// `hasInstallRequestEnded` is never cleared: only the First read's wait reads it.
+    private func installRequestDidEnd() async {
+        hasInstallRequestEnded = true
+        await endFirstReadWaitIfReady()
+        // For a response that comes after the First read, which does not always wait for this request.
+        handlePossibleAttributionUpdate()
+    }
+
+    /// The First read goes now, not at its next poll, which can be the timer.
+    private func endFirstReadWaitIfReady() async {
+        if let wait = firstReadWaitTask, await isFirstReadReady() {
             wait.cancel()
         }
+    }
+
+    /// A known AppsFlyer network takes priority over the install response in `getAttributionResult()`.
+    private func isFirstReadReady() async -> Bool {
+        guard isRemoteConfigLoaded else { return false }
+        if await appsflyerManager?.hasConversionDataBeenReceived() == false { return false }
+        // On a First launch in China `reconfigure` starts the install request only after the First read: a wait for it would last until the timeout.
+        if hasInstallRequestEnded || AppEnvironment.isChina { return true }
+        return await appsflyerManager?.getDeeplinkResult()?["network"] != nil
     }
 
     private func waitUntilRemoteConfigLoaded() async {
         guard isRemoteConfigLoaded == false else { return }
         await withCheckedContinuation { remoteConfigLoadWaiters.append($0) }
+    }
+
+    private var canWaitForFirstLaunchData: Bool {
+        configuration?.appSettings.isFirstLaunch == true && hasConfigurationTimedOut == false && isConfiguredSend == false
     }
 
     private func firstReadRemoteConfigUpdateDidEnd() {
@@ -611,8 +639,7 @@ public actor AppService {
     /// On a First launch, waits for the Remote Config update the First read started, so a successful one has its values in before `.finished`.
     /// Returns also when it failed or the configuration timed out; at once on a Repeat launch, with no such update in flight, or once `.finished` is out.
     private func waitForRemoteConfigUpdateOfFirstRead() async {
-        guard configuration?.appSettings.isFirstLaunch == true, isFirstReadRemoteConfigUpdateInFlight,
-              hasConfigurationTimedOut == false, isConfiguredSend == false else { return }
+        guard canWaitForFirstLaunchData, isFirstReadRemoteConfigUpdateInFlight else { return }
         await withCheckedContinuation { firstReadRemoteConfigUpdateWaiters.append($0) }
     }
 
@@ -702,7 +729,6 @@ public actor AppService {
 // MARK: Attribution Start
 extension AppService {
     
-    /// Apart from the launch chain: `.finished`, the timer and AppsFlyer do not wait for the install request.
     func handleAttributionInstall() {
         // Keep the task active until the send of a saved purchase ends to prevent duplicate requests.
         guard installRequestTask == nil else { return }
@@ -749,7 +775,7 @@ extension AppService {
         
         _ = await AttributionManager.shared.syncOnAppStart { error in
             await AppServicesStatus.shared.updateStatus(.completed(error), for: .attribution)
-            await self.handlePossibleAttributionUpdate()
+            await self.installRequestDidEnd()
         }
     }
 }
@@ -767,7 +793,7 @@ extension AppService {
         }
         
         if isUpdated == false {
-            await waitForConversionDataAndRemoteConfigLoadUntilTimer()
+            await waitUntilFirstReadIsReady()
         }
         
         let result = await getAttributionResult()
@@ -828,16 +854,14 @@ extension AppService {
         }
     }
 
-    /// On First launch, waits for AppsFlyer success or failure and for the Remote Config load, or for the configuration timeout.
+    /// Returns also when the read is not ready: on a Repeat launch, at the configuration timeout and once `.finished` is out.
     /// Before the timeout the load ends first, so its response does not replace the values of the First read's Remote Config update.
-    private func waitForConversionDataAndRemoteConfigLoadUntilTimer() async {
-        guard configuration?.appSettings.isFirstLaunch == true,
-              hasConfigurationTimedOut == false, isConfiguredSend == false else { return }
+    private func waitUntilFirstReadIsReady() async {
+        guard canWaitForFirstLaunchData else { return }
         // Poll without a separate timeout so the configuration timer remains the only limit: it cancels this task.
         // Ending the waiters of `waitUntilRemoteConfigLoaded()` instead would let the install request go before the load.
         let wait = Task {
-            while Task.isCancelled == false,
-                  await appsflyerManager?.hasConversionDataBeenReceived() == false || isRemoteConfigLoaded == false {
+            while Task.isCancelled == false, await isFirstReadReady() == false {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
             }
         }
