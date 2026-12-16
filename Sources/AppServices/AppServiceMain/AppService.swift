@@ -63,8 +63,11 @@ public actor AppService {
     private var attAnswerApplicationTask: Task<Void, Never>?
     private var isRemoteConfigLoaded = false
     private var remoteConfigLoadWaiters: [CheckedContinuation<Void, Never>] = []
+    private var isFirstReadRemoteConfigUpdateInFlight = false
+    private var firstReadRemoteConfigUpdateWaiters: [CheckedContinuation<Void, Never>] = []
     private var isAttributionRead = false
     private var attributionReadWaiters: [CheckedContinuation<Void, Never>] = []
+    private var finishedWaiters: [CheckedContinuation<Void, Never>] = []
     private var isChinaDelayOver = false
     private var chinaDelayWaiters: [CheckedContinuation<Void, Never>] = []
     private var installRequestTask: Task<Void, Never>?
@@ -305,7 +308,7 @@ public actor AppService {
     private var isAppsflyerStartPending = false
     private var firstReadTask: Task<Void, Never>?
     private var repeatReadTask: Task<Void, Never>?
-    private var conversionDataWaitTask: Task<Void, Never>?
+    private var firstReadWaitTask: Task<Void, Never>?
     private var hasConfigurationTimedOut = false
     
     private func handleActivation() {
@@ -362,6 +365,7 @@ public actor AppService {
         
         handleAttributionInstall()
         await firstRead()
+        await waitForRemoteConfigUpdateOfFirstRead()
         await signForConfigurationFinish()
         
         // The pass during which the configuration timed out has the timer's line instead.
@@ -378,8 +382,8 @@ public actor AppService {
         }
     }
     
-    /// Timeout cancels only the wait for conversion data.
-    /// The First read must complete before `.finished`.
+    /// Timeout ends the First read's waits (conversion data, Remote Config load) and the wait for its Remote Config update.
+    /// The First read still completes before `.finished`.
     private func startConfigurationTimer() {
         // No configuration on the test-environment path: it sends `.finished` itself.
         guard let timeout = configuration?.configurationTimeout, isConfiguredSend == false else { return }
@@ -387,9 +391,10 @@ public actor AppService {
         Task {
             try? await Task.sleep(nanoseconds: UInt64(timeout) * 1_000_000_000)
             guard isConfiguredSend == false else { return }
-            // No suspension between the two: the wait is either refused by the flag or cancelled here.
+            // No suspension between these: each of the two waits is either refused by the flag or ended here.
             hasConfigurationTimedOut = true
-            conversionDataWaitTask?.cancel()
+            firstReadWaitTask?.cancel()
+            endWaitForRemoteConfigUpdateOfFirstRead()
             print("[AppServices] \(Date()) ⏱️ init timeout after \(timeout) seconds")
             await firstRead()
             await signForConfigurationFinish()
@@ -422,6 +427,7 @@ public actor AppService {
                 }
             }
         }
+        await waitForRemoteConfigUpdateOfFirstRead()
         await signForConfigurationFinish()
     }
     
@@ -487,7 +493,7 @@ public actor AppService {
                 Task {
                     let error = self.remoteConfigManager?.remoteError
                     await AppServicesStatus.shared.updateStatus(.completed(error), for: .remoteConfig)
-                    self.remoteConfigDidLoad()
+                    await self.remoteConfigDidLoad()
                 }
             }
         }
@@ -577,15 +583,37 @@ public actor AppService {
     }
 
     /// Also after a failed load. The manager keeps a single load callback: a second `configure` call would replace it.
-    private func remoteConfigDidLoad() {
+    private func remoteConfigDidLoad() async {
         isRemoteConfigLoaded = true
         remoteConfigLoadWaiters.forEach { $0.resume() }
         remoteConfigLoadWaiters.removeAll()
+        // AppsFlyer has already answered: the First read goes now, not at its next poll, which can be the timer.
+        if let wait = firstReadWaitTask, await appsflyerManager?.hasConversionDataBeenReceived() == true {
+            wait.cancel()
+        }
     }
 
     private func waitUntilRemoteConfigLoaded() async {
         guard isRemoteConfigLoaded == false else { return }
         await withCheckedContinuation { remoteConfigLoadWaiters.append($0) }
+    }
+
+    private func firstReadRemoteConfigUpdateDidEnd() {
+        isFirstReadRemoteConfigUpdateInFlight = false
+        endWaitForRemoteConfigUpdateOfFirstRead()
+    }
+
+    private func endWaitForRemoteConfigUpdateOfFirstRead() {
+        firstReadRemoteConfigUpdateWaiters.forEach { $0.resume() }
+        firstReadRemoteConfigUpdateWaiters.removeAll()
+    }
+
+    /// On a First launch, waits for the Remote Config update the First read started, so a successful one has its values in before `.finished`.
+    /// Returns also when it failed or the configuration timed out; at once on a Repeat launch, with no such update in flight, or once `.finished` is out.
+    private func waitForRemoteConfigUpdateOfFirstRead() async {
+        guard configuration?.appSettings.isFirstLaunch == true, isFirstReadRemoteConfigUpdateInFlight,
+              hasConfigurationTimedOut == false, isConfiguredSend == false else { return }
+        await withCheckedContinuation { firstReadRemoteConfigUpdateWaiters.append($0) }
     }
 
     private func chinaDelayDidEnd() {
@@ -612,6 +640,12 @@ public actor AppService {
     private func waitUntilAttributionRead() async {
         guard isAttributionRead == false else { return }
         await withCheckedContinuation { attributionReadWaiters.append($0) }
+    }
+
+    /// Ended only by `signForConfigurationFinish`. The test-environment path sends `.finished` without it and reads no attribution, so nothing waits here on it.
+    private func waitUntilFinishedSent() async {
+        guard isConfiguredSend == false else { return }
+        await withCheckedContinuation { finishedWaiters.append($0) }
     }
 
     private func handleATTAnswered(_ answer: ATTAnswer) async {
@@ -733,7 +767,7 @@ extension AppService {
         }
         
         if isUpdated == false {
-            await waitForConversionDataUntilTimer()
+            await waitForConversionDataAndRemoteConfigLoadUntilTimer()
         }
         
         let result = await getAttributionResult()
@@ -746,18 +780,13 @@ extension AppService {
         let currentUserInfo = getUserInfo()
         
         if currentUserInfo == nil || currentUserInfo?.userSource != result.network {
-            // Taken at the write: a non-organic value written after `.finished` needs `.updated`; an earlier one the Host app reads on `.finished`.
+            // Taken at the write: a non-organic value written after `.finished` needs `.updated`; an earlier one is there when `.finished` is sent.
             let reportsUpdate = isConfiguredSend
             setUserInfo(UserInfo(userSource: result.network, attrInfo: result.userAttribution))
             if result.network == .organic {
                 await sendUserAttribution(userAttribution: attributionDict, status: [:])
                 
-                await remoteConfigManager?.updateRemoteConfig([:]) { [weak self] in
-                    Task {
-                        let error = await self?.remoteConfigManager?.remoteError
-                        await AppServicesStatus.shared.updateStatus(.completed(error), for: .remoteConfig)
-                    }
-                }
+                await updateRemoteConfig([:], isFirstRead: isUpdated == false)
             } else {
                 if isUpdated {
                     await sendUserAttributionUpdate(userAttribution: attributionDict)
@@ -768,12 +797,7 @@ extension AppService {
                     emit(.updated(attributionDict))
                 }
                 
-                await remoteConfigManager?.updateRemoteConfig(attributionDict) { [weak self] in
-                    Task {
-                        let error = await self?.remoteConfigManager?.remoteError
-                        await AppServicesStatus.shared.updateStatus(.completed(error), for: .remoteConfig)
-                    }
-                }
+                await updateRemoteConfig(attributionDict, isFirstRead: isUpdated == false)
             }
         } else {
             Task {
@@ -787,19 +811,39 @@ extension AppService {
         }
     }
     
-    /// On First launch, waits for AppsFlyer success, failure, or configuration timeout.
-    private func waitForConversionDataUntilTimer() async {
+    /// `isFirstReadRemoteConfigUpdateInFlight` is set before the request is made: its completion cannot come first and leave the flag set.
+    private func updateRemoteConfig(_ properties: [String: String], isFirstRead: Bool) async {
+        guard let remoteConfigManager else { return }
+        if isFirstRead {
+            isFirstReadRemoteConfigUpdateInFlight = true
+        }
+        await remoteConfigManager.updateRemoteConfig(properties) { [weak self] in
+            Task {
+                let error = await self?.remoteConfigManager?.remoteError
+                await AppServicesStatus.shared.updateStatus(.completed(error), for: .remoteConfig)
+                if isFirstRead {
+                    await self?.firstReadRemoteConfigUpdateDidEnd()
+                }
+            }
+        }
+    }
+
+    /// On First launch, waits for AppsFlyer success or failure and for the Remote Config load, or for the configuration timeout.
+    /// Before the timeout the load ends first, so its response does not replace the values of the First read's Remote Config update.
+    private func waitForConversionDataAndRemoteConfigLoadUntilTimer() async {
         guard configuration?.appSettings.isFirstLaunch == true,
               hasConfigurationTimedOut == false, isConfiguredSend == false else { return }
-        // Poll without a separate timeout so the configuration timer remains the only limit.
+        // Poll without a separate timeout so the configuration timer remains the only limit: it cancels this task.
+        // Ending the waiters of `waitUntilRemoteConfigLoaded()` instead would let the install request go before the load.
         let wait = Task {
-            while Task.isCancelled == false, await appsflyerManager?.hasConversionDataBeenReceived() == false {
+            while Task.isCancelled == false,
+                  await appsflyerManager?.hasConversionDataBeenReceived() == false || isRemoteConfigLoaded == false {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
             }
         }
-        conversionDataWaitTask = wait
+        firstReadWaitTask = wait
         await wait.value
-        conversionDataWaitTask = nil
+        firstReadWaitTask = nil
     }
     
     func getAttributionResult() async -> (network: UserNetworkSource, userAttribution: [String: String]) {
@@ -836,13 +880,15 @@ extension AppService {
 
 // MARK: Attrubution Update
 extension AppService {
-    /// After the first read of attribution, so `.updated` does not come before it.
+    /// After the first read of attribution, so `.updated` does not come before it, and after `.finished`,
+    /// so attribution does not change while `.finished` waits for the Remote Config update of the First read.
     /// One Repeat read at a time: an older read would otherwise write over a newer one or send its `.updated` after it.
     func handlePossibleAttributionUpdate() {
         let previous = repeatReadTask
         repeatReadTask = Task {
             await previous?.value
             await waitUntilAttributionRead()
+            await waitUntilFinishedSent()
             await handleAttributionFinish(isUpdated: true)
         }
     }
@@ -854,6 +900,8 @@ extension AppService {
         guard isConfiguredSend == false else { return }
         emit(.finished)
         isConfiguredSend = true
+        finishedWaiters.forEach { $0.resume() }
+        finishedWaiters.removeAll()
         Task {
             await sendConfigurationFinished(status: [:])
         }
