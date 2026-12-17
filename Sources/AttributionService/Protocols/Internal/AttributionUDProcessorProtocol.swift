@@ -2,6 +2,9 @@
 import Foundation
 
 internal protocol AttributionUDProcessorProtocol {
+    func getUniqueUserID() -> String?
+    func saveUniqueUserID(_ id: String)
+
     func getInstallData() -> AttributionInstallRequestModel?
     func saveInstallData(_ data: AttributionInstallRequestModel)
     func deleteSavedInstallData()

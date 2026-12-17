@@ -494,13 +494,13 @@ public actor AppService {
         
         let savedIDFV = await AttributionManager.shared.installResultData?.idfv
         let uuid = await AttributionManager.shared.savedUserUUID
-        let uniqueId = await AttributionManager.shared.uniqueUserID
         
         let id: String?
-        if savedIDFV != nil {
-            id = await AttributionManager.shared.uniqueUserID
+        // The ID is read only when it is chosen: reading it can store it on the device.
+        if savedIDFV == nil, let uuid {
+            id = uuid
         } else {
-            id = uuid ?? uniqueId
+            id = await AttributionManager.shared.uniqueUserID
         }
         if let id, id != "" {
             guard !idConfigured else {

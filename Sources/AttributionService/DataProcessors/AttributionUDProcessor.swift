@@ -10,6 +10,15 @@ class AttributionUDProcessor: AttributionUDProcessorProtocol {
     fileprivate let generatedTokenKey = "ANALYTICS_GENERATED_TOKEN"
     fileprivate let installResult = "ANALYTICS_INSTALL_RESULT"
     fileprivate let fcmTokenKey = "ANALYTICS_FCM_TOKEN"
+    fileprivate let uniqueUserIDKey = "STORED_UUID_KEY"
+    
+    func getUniqueUserID() -> String? {
+        return userDefaults.string(forKey: uniqueUserIDKey)
+    }
+    
+    func saveUniqueUserID(_ id: String) {
+        userDefaults.set(id, forKey: uniqueUserIDKey)
+    }
     
     func getInstallData() -> AttributionInstallRequestModel? {
         let dataOrNil = userDefaults.object(forKey: installDataKey) as? Data

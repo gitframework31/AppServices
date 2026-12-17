@@ -8,8 +8,21 @@ public actor AttributionManager {
     public static var shared: AttributionManager = AttributionManager()
     public var uniqueUserID: String? {
         get async {
-            return dataProcessor.uuid
+            return uniqueID
         }
+    }
+    
+    /// The stored ID comes first: derived once, it stays the same when the IDFV changes later.
+    /// With nothing stored and no IDFV it is empty and not stored, so a later call that has an IDFV stores it.
+    private var uniqueID: String {
+        if let storedID = udProcessor.getUniqueUserID() {
+            return storedID
+        }
+        guard let derivedID = dataProcessor.uuid else {
+            return ""
+        }
+        udProcessor.saveUniqueUserID(derivedID)
+        return derivedID
     }
     
     var serverProcessor: AttributionServerProcessorProtocol?
@@ -42,7 +55,7 @@ public actor AttributionManager {
         let osVersion = dataProcessor.osVersion
         let appVersion = dataProcessor.appVersion
         let isTrackingEnabled = dataProcessor.isAdTrackingEnabled
-        let uuid = dataProcessor.uuid
+        let uuid = uniqueID
         let idfa = dataProcessor.idfa
         let idfv = dataProcessor.idfv
         let storeCountry = dataProcessor.storeCountry
@@ -105,7 +118,7 @@ public actor AttributionManager {
         let jws = details.jws
         let originalTransactionID = details.originalTransactionID
         let decodedTransaction = details.decodedTransaction
-        let uuid = dataProcessor.uuid
+        let uuid = uniqueID
         
         let introPrice = introductoryPrice ?? 0
         
@@ -178,7 +191,7 @@ public actor AttributionManager {
             let status = ATTrackingManager.trackingAuthorizationStatus
             if status == .authorized {
                 let idfaOrNil = dataProcessor.idfa
-                let uuid = dataProcessor.uuid
+                let uuid = uniqueID
                 result = idfaOrNil ?? uuid
             } else {
                 if let savedGeneratedUUID = udProcessor.getGeneratedToken() {
@@ -192,7 +205,7 @@ public actor AttributionManager {
             }
         } else {
             let idfaOrNil = dataProcessor.idfa
-            let uuid = dataProcessor.uuid
+            let uuid = uniqueID
             result = idfaOrNil ?? uuid
         }
         

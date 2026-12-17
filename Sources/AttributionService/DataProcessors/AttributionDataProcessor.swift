@@ -23,8 +23,11 @@ class AttributionDataProcessor: AttributionDataProcessorProtocol {
         return uuid
     }
     
-    var uuid: String {
-        let idfv = UIDevice.current.identifierForVendor?.uuidString ?? ""
+    /// `nil` while the system has no IDFV, for example after a restart of the device until its first unlock.
+    var uuid: String? {
+        guard let idfv = UIDevice.current.identifierForVendor?.uuidString else {
+            return nil
+        }
         let range = idfv.index(idfv.startIndex, offsetBy: 14)
         return idfv.replacingCharacters(in: range...range, with: "F")
     }
