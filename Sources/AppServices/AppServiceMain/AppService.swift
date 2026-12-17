@@ -285,6 +285,10 @@ public actor AppService {
                 guard let self else { return }
                 Task { await self.handleActivation() }
             }
+            NotificationCenter.default.addObserver(forName:  UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+                // Not in a task: the app can be suspended before it runs, and the activation could then come first.
+                MainActor.assumeIsolated { self?.isAppsflyerStartDue = true }
+            }
             NotificationCenter.default.addObserver(forName:  NSNotification.Name("FCMTokenUpdated"), object: nil, queue: .main) { [weak self] notification in
                 guard let self else { return }
                 Task { await self.handleFCMTokenUpdate(notification) }
@@ -307,6 +311,7 @@ public actor AppService {
     
     private var initialFlowStarted = false
     private var isAppsflyerStartPending = false
+    @MainActor private var isAppsflyerStartDue = true
     private var firstReadTask: Task<Void, Never>?
     private var repeatReadTask: Task<Void, Never>?
     private var firstReadWaitTask: Task<Void, Never>?
@@ -320,12 +325,20 @@ public actor AppService {
     }
     
     private func initialFlow() {
-        guard !initialFlowStarted else {return}
+        // Claimed here, before any suspension: an activation that comes while the chain sets the User ID
+        // could otherwise reach the start before it is set.
+        let startsAppsflyer = claimAppsflyerStart()
+        guard !initialFlowStarted else {
+            if startsAppsflyer {
+                Task {
+                    await configureID()
+                    await startAppsflyerAndCheckReconfig()
+                }
+            }
+            return
+        }
         initialFlowStarted = true
         
-        // Claimed here, before the chain's first suspension: a chain scheduled before the ATT answer
-        // would otherwise find the flag already cleared when it gets to AppsFlyer.
-        let startsAppsflyer = claimAppsflyerStart()
         Task {
             await isFirstLaunchInChina() ? chineseFlow(startsAppsflyer: startsAppsflyer) : normalFlow(startsAppsflyer: startsAppsflyer)
         }
@@ -339,11 +352,21 @@ public actor AppService {
         return configuration?.appSettings.isFirstLaunch == true
     }
     
-    /// A chain that gets `false` skips AppsFlyer: the start claimed earlier is still waiting
+    /// An activation that gets `false` skips AppsFlyer: the start claimed earlier is still waiting
     /// and clears the flag when its wait ends.
     private func claimAppsflyerStart() -> Bool {
         guard isAppsflyerStartPending == false else { return false }
         isAppsflyerStartPending = true
+        return true
+    }
+    
+    /// Grants the start once from a launch or a return from background until the next `didEnterBackground`,
+    /// which makes it due again. Refused while in background: the start stays due for a later activation.
+    /// The caller starts the SDK after a hop to the AppsFlyer manager, so the start itself can still land in background.
+    @MainActor
+    private func takeDueAppsflyerStart() -> Bool {
+        guard isAppsflyerStartDue, UIApplication.shared.applicationState != .background else { return false }
+        isAppsflyerStartDue = false
         return true
     }
     
@@ -453,6 +476,8 @@ public actor AppService {
         await withTaskGroup(of: Void.self) { group in
             group.addTask { [weak self] in
                 if await self?.appsflyerManager?.getCustomerUserID() != nil {
+                    // Taken last: without a User ID the start stays due, and an activation with no start due still checks for the restart below.
+                    guard await self?.takeDueAppsflyerStart() == true else { return }
                     try? await self?.appsflyerManager?.startAppsflyer()
                 } else {
                     await self?.sentryManager?.log(NSError(domain: "appservices.appsflyer.noCustomerUserID", code: 1001))
