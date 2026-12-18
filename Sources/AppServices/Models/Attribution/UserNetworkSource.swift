@@ -3,7 +3,6 @@ import Foundation
 public enum UserNetworkSource: Hashable, Sendable, RawRepresentable, Codable {
     case organic
     case asa
-    case ipat
     case test_premium
     case tiktok_full_access
     case other(String)
@@ -12,7 +11,6 @@ public enum UserNetworkSource: Hashable, Sendable, RawRepresentable, Codable {
         switch rawValue {
         case "organic": self = .organic
         case "Apple Search Ads": self = .asa
-        case "ipat": self = .ipat
         case "Full_Access": self = .test_premium
         case "tiktok_full_access": self = .tiktok_full_access
         default: self = .other(rawValue)
@@ -23,7 +21,6 @@ public enum UserNetworkSource: Hashable, Sendable, RawRepresentable, Codable {
         switch self {
         case .organic: return "organic"
         case .asa: return "Apple Search Ads"
-        case .ipat: return "ipat"
         case .test_premium: return "Full_Access"
         case .tiktok_full_access: return "tiktok_full_access"
         case .other(let rawValue): return rawValue

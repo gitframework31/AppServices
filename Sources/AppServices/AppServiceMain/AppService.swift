@@ -633,13 +633,12 @@ public actor AppService {
         }
     }
 
-    /// A known AppsFlyer network takes priority over the install response in `getAttributionResult()`.
+    /// Outside China the First read is ready only once the install request has ended, also when AppsFlyer named a network: only the server's answer says whether the install is IPAT.
     private func isFirstReadReady() async -> Bool {
         guard isRemoteConfigLoaded else { return false }
         if await appsflyerManager?.hasConversionDataBeenReceived() == false { return false }
         // On a First launch in China `reconfigure` starts the install request only after the First read: a wait for it would last until the timeout.
-        if hasInstallRequestEnded || AppEnvironment.isChina { return true }
-        return await appsflyerManager?.getDeeplinkResult()?["network"] != nil
+        return hasInstallRequestEnded || AppEnvironment.isChina
     }
 
     private func waitUntilRemoteConfigLoaded() async {
@@ -824,20 +823,29 @@ extension AppService {
         let result = await getAttributionResult()
         
         var attributionDict: [String: String] = ["network": result.network.rawValue]
+        if let isIPAT = result.isIPAT {
+            attributionDict["ipat"] = String(isIPAT)
+        }
         if result.userAttribution.isEmpty == false {
             attributionDict += result.userAttribution
         }
         
         let currentUserInfo = getUserInfo()
         
-        if currentUserInfo == nil || currentUserInfo?.userSource != result.network {
+        if currentUserInfo == nil || currentUserInfo?.userSource != result.network || currentUserInfo?.isIPAT != result.isIPAT {
             // Taken at the write: a non-organic value written after `.finished` needs `.updated`; an earlier one is there when `.finished` is sent.
             let reportsUpdate = isConfiguredSend
-            setUserInfo(UserInfo(userSource: result.network, attrInfo: result.userAttribution))
+            setUserInfo(UserInfo(userSource: result.network, isIPAT: result.isIPAT, attrInfo: result.userAttribution))
             if result.network == .organic {
-                await sendUserAttribution(userAttribution: attributionDict, status: [:])
+                // For an organic user only a newly known or changed IPAT flag reaches Remote Config, and it never brings `.updated`.
+                let changedIPAT = result.isIPAT != currentUserInfo?.isIPAT ? result.isIPAT : nil
+                if isUpdated, changedIPAT != nil {
+                    await sendUserAttributionUpdate(userAttribution: attributionDict)
+                } else {
+                    await sendUserAttribution(userAttribution: attributionDict, status: [:])
+                }
                 
-                await updateRemoteConfig([:], isFirstRead: isUpdated == false)
+                await updateRemoteConfig(changedIPAT.map { ["ipat": String($0)] } ?? [:], isFirstRead: isUpdated == false)
             } else {
                 if isUpdated {
                     await sendUserAttributionUpdate(userAttribution: attributionDict)
@@ -895,12 +903,12 @@ extension AppService {
         firstReadWaitTask = nil
     }
     
-    func getAttributionResult() async -> (network: UserNetworkSource, userAttribution: [String: String]) {
+    /// IPAT is not a source: it goes beside whichever source wins.
+    func getAttributionResult() async -> (network: UserNetworkSource, isIPAT: Bool?, userAttribution: [String: String]) {
         let deepLinkResult = await appsflyerManager?.getDeeplinkResult() ?? [:]
 
         let asaResult = await AttributionManager.shared.installResultData
         
-        let isIPAT = asaResult?.isIPAT ?? false
         let isASA = (asaResult?.asaAttribution["campaignName"] as? String != nil) ||
         (asaResult?.asaAttribution["campaign_name"] as? String != nil)
         
@@ -916,14 +924,12 @@ extension AppService {
                 networkSource = .other(networkValue)
             }
             userAttribution = deepLinkResult
-        } else if isIPAT {
-            networkSource = .ipat
         } else if isASA {
             networkSource = .asa
             userAttribution = asaResult?.asaAttribution ?? [:]
         }
         
-        return (networkSource, userAttribution)
+        return (networkSource, asaResult?.isIPAT, userAttribution)
     }
 }
 
