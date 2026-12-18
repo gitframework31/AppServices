@@ -73,6 +73,7 @@ public actor AppfslyerManager: NSObject {
     public var deeplinkError: Error? = nil
     private var storedConversionInfo: AppfslyerConversionInfo?
     private let onConversionDataReceived: @Sendable () async -> Void
+    private let onConversionDataFailed: @Sendable (Error) async -> Void
     
     private func setContinuation(_ continuation: ConversionDataContinuation) {
         self.conversionDataContinuation = continuation
@@ -98,7 +99,15 @@ public actor AppfslyerManager: NSObject {
     
     /// `onConversionDataReceived` runs at the end of every successful conversion data callback.
     public init(config: AppsflyerConfigurationData, onConversionDataReceived: @escaping @Sendable () async -> Void = {}) {
+        self.init(config: config, onConversionDataReceived: onConversionDataReceived, onConversionDataFailed: { _ in })
+    }
+    
+    /// `onConversionDataFailed` runs at the end of every failed conversion data callback.
+    package init(config: AppsflyerConfigurationData,
+                 onConversionDataReceived: @escaping @Sendable () async -> Void,
+                 onConversionDataFailed: @escaping @Sendable (Error) async -> Void) {
         self.onConversionDataReceived = onConversionDataReceived
+        self.onConversionDataFailed = onConversionDataFailed
         super.init()
         AppsFlyerLib.shared().appsFlyerDevKey = config.appsFlyerDevKey
         AppsFlyerLib.shared().appleAppID = config.appleAppID
@@ -235,6 +244,7 @@ extension AppfslyerManager: AppsFlyerLibDelegate {
             await setConversionError(error)
             await self.markConversionDataReceived() // Mark as received even on failure
             await updateContinuation(error)
+            await onConversionDataFailed(error)
         }
     }
     

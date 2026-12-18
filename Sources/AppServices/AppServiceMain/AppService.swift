@@ -72,6 +72,8 @@ public actor AppService {
     private var chinaDelayWaiters: [CheckedContinuation<Void, Never>] = []
     private var installRequestTask: Task<Void, Never>?
     private var hasInstallRequestEnded = false
+    private var launchSteps = LaunchSteps()
+    private var appsflyerSession = AppsflyerSessionStatus()
     var isConfigured: Bool = false
     var isConfiguredSend: Bool = false
     
@@ -164,7 +166,9 @@ public actor AppService {
         
         // Conversion data can come when no read of attribution is waiting for them, so each successful arrival starts a Repeat read.
         appsflyerManager = AppfslyerManager(config: configuration.appsflyerConfig) { [weak self] in
-            await self?.handlePossibleAttributionUpdate()
+            await self?.conversionDataDidArrive()
+        } onConversionDataFailed: { [weak self] error in
+            await self?.conversionDataDidFail(error)
         }
         
         Task {
@@ -439,6 +443,7 @@ public actor AppService {
         await firstRead()
         handleAttributionInstall()
         
+        let attempt = launchSteps.attempt
         await remoteConfigManager?.updateRemoteConfig([:]) { [weak self] in
             guard let self else { return }
             Task {
@@ -448,6 +453,7 @@ public actor AppService {
                     Task {
                         let error = await self.remoteConfigManager?.remoteError
                         await AppServicesStatus.shared.updateStatus(.completed(error), for: .remoteConfig)
+                        await self.endLaunchStep(.remoteConfigLoaded, error: error, of: attempt)
                     }
                 }
             }
@@ -461,6 +467,7 @@ public actor AppService {
             shouldReconfigure = false
             // A new attempt: the restart after `.noInternet` reads anew.
             firstReadTask = nil
+            launchSteps.beginAttempt()
             await reconfigure()
         }
     }
@@ -477,8 +484,7 @@ public actor AppService {
             group.addTask { [weak self] in
                 if await self?.appsflyerManager?.getCustomerUserID() != nil {
                     // Taken last: without a User ID the start stays due, and an activation with no start due still checks for the restart below.
-                    guard await self?.takeDueAppsflyerStart() == true else { return }
-                    try? await self?.appsflyerManager?.startAppsflyer()
+                    await self?.startAppsflyerIfDue()
                 } else {
                     await self?.sentryManager?.log(NSError(domain: "appservices.appsflyer.noCustomerUserID", code: 1001))
                 }
@@ -486,6 +492,17 @@ public actor AppService {
             group.addTask { [weak self] in
                 await self?.checkIfReconfigNeeded()
             }
+        }
+    }
+    
+    private func startAppsflyerIfDue() async {
+        guard await takeDueAppsflyerStart(), let appsflyerManager else { return }
+        appsflyerSession.startBegan()
+        do {
+            try await appsflyerManager.startAppsflyer()
+            appsflyerSession.startEnded(error: nil)
+        } catch {
+            appsflyerSession.startEnded(error: error)
         }
     }
     
@@ -520,7 +537,8 @@ public actor AppService {
                 Task {
                     let error = self.remoteConfigManager?.remoteError
                     await AppServicesStatus.shared.updateStatus(.completed(error), for: .remoteConfig)
-                    await self.remoteConfigDidLoad()
+                    // Counts for the first attempt: the manager began its first load when it was created, before any restart.
+                    await self.remoteConfigDidLoad(error: error, of: LaunchSteps.initialAttempt)
                 }
             }
         }
@@ -610,7 +628,8 @@ public actor AppService {
     }
 
     /// Also after a failed load. The manager keeps a single load callback: a second `configure` call would replace it.
-    private func remoteConfigDidLoad() async {
+    private func remoteConfigDidLoad(error: Error?, of attempt: Int) async {
+        launchSteps.end(.remoteConfigLoaded, error: error, of: attempt)
         isRemoteConfigLoaded = true
         remoteConfigLoadWaiters.forEach { $0.resume() }
         remoteConfigLoadWaiters.removeAll()
@@ -619,7 +638,8 @@ public actor AppService {
 
     /// Not the end of `installRequestTask`, which can last until a saved purchase is sent.
     /// `hasInstallRequestEnded` is never cleared: only the First read's wait reads it.
-    private func installRequestDidEnd() async {
+    private func installRequestDidEnd(error: Error?, of attempt: Int) async {
+        launchSteps.end(.attributionServerHandled, error: error, of: attempt)
         hasInstallRequestEnded = true
         await endFirstReadWaitIfReady()
         // For a response that comes after the First read, which does not always wait for this request.
@@ -650,7 +670,9 @@ public actor AppService {
         configuration?.appSettings.isFirstLaunch == true && hasConfigurationTimedOut == false && isConfiguredSend == false
     }
 
-    private func firstReadRemoteConfigUpdateDidEnd() {
+    private func remoteConfigUpdateDidEnd(error: Error?, isFirstRead: Bool, of attempt: Int) {
+        launchSteps.end(.remoteConfigUpdated, error: error, of: attempt)
+        guard isFirstRead else { return }
         isFirstReadRemoteConfigUpdateInFlight = false
         endWaitForRemoteConfigUpdateOfFirstRead()
     }
@@ -700,6 +722,7 @@ public actor AppService {
     }
 
     private func handleATTAnswered(_ answer: ATTAnswer) async {
+        launchSteps.endForProcess(.attConcentGiven, error: answer.error)
         await waitUntilServicesConfigured()
         
         let status = answer.status
@@ -738,6 +761,7 @@ public actor AppService {
     func reconfigureAfterATT(_ status: ATTrackingManager.AuthorizationStatus, error: Error? = nil) async {
         // The 6 s limit and every "connected" report of the network monitor call this: the first call restarts.
         guard isChinaDelayOver == false else { return }
+        launchSteps.beginAttempt()
         // Before `reconfigure`: its read of attribution waits for the conversion data of the AppsFlyer start this opens.
         chinaDelayDidEnd()
         await sendConfigurationStarted(status: [:])
@@ -765,6 +789,7 @@ extension AppService {
     }
     
     private func sendInstallRequest() async {
+        let attempt = launchSteps.attempt
         let installPath = "/install-application"
         let purchasePath = "/subscribe"
         let tokensPath = "/tokens"
@@ -799,7 +824,7 @@ extension AppService {
         
         _ = await AttributionManager.shared.syncOnAppStart { error in
             await AppServicesStatus.shared.updateStatus(.completed(error), for: .attribution)
-            await self.installRequestDidEnd()
+            await self.installRequestDidEnd(error: error, of: attempt)
         }
     }
 }
@@ -807,6 +832,7 @@ extension AppService {
 // MARK: Attribution finished
 extension AppService {
     func handleAttributionFinish(isUpdated: Bool) async {
+        let attempt = launchSteps.attempt
         let isInternetError = await checkIsNoInternetError()
         
         if isInternetError && checkIsNoInternetHandledOrIgnored() == false && isUpdated == false {
@@ -842,23 +868,25 @@ extension AppService {
                 if isUpdated, changedIPAT != nil {
                     await sendUserAttributionUpdate(userAttribution: attributionDict)
                 } else {
-                    await sendUserAttribution(userAttribution: attributionDict, status: [:])
+                    await sendUserAttribution(userAttribution: attributionDict, status: launchStatus)
                 }
                 
-                await updateRemoteConfig(changedIPAT.map { ["ipat": String($0)] } ?? [:], isFirstRead: isUpdated == false)
+                await updateRemoteConfig(changedIPAT.map { ["ipat": String($0)] } ?? [:], isFirstRead: isUpdated == false, of: attempt)
             } else {
                 if isUpdated {
                     await sendUserAttributionUpdate(userAttribution: attributionDict)
                 } else {
-                    await sendUserAttribution(userAttribution: attributionDict, status: [:])
+                    await sendUserAttribution(userAttribution: attributionDict, status: launchStatus)
                 }
                 if reportsUpdate {
                     emit(.updated(attributionDict))
                 }
                 
-                await updateRemoteConfig(attributionDict, isFirstRead: isUpdated == false)
+                await updateRemoteConfig(attributionDict, isFirstRead: isUpdated == false, of: attempt)
             }
         } else {
+            // Nothing changed, so no request is made: the step ends without an error.
+            launchSteps.end(.remoteConfigUpdated, error: nil, of: attempt)
             Task {
                 let error = remoteConfigManager?.remoteError
                 await AppServicesStatus.shared.updateStatus(.completed(error), for: .remoteConfig)
@@ -871,7 +899,7 @@ extension AppService {
     }
     
     /// `isFirstReadRemoteConfigUpdateInFlight` is set before the request is made: its completion cannot come first and leave the flag set.
-    private func updateRemoteConfig(_ properties: [String: String], isFirstRead: Bool) async {
+    private func updateRemoteConfig(_ properties: [String: String], isFirstRead: Bool, of attempt: Int) async {
         guard let remoteConfigManager else { return }
         if isFirstRead {
             isFirstReadRemoteConfigUpdateInFlight = true
@@ -880,9 +908,7 @@ extension AppService {
             Task {
                 let error = await self?.remoteConfigManager?.remoteError
                 await AppServicesStatus.shared.updateStatus(.completed(error), for: .remoteConfig)
-                if isFirstRead {
-                    await self?.firstReadRemoteConfigUpdateDidEnd()
-                }
+                await self?.remoteConfigUpdateDidEnd(error: error, isFirstRead: isFirstRead, of: attempt)
             }
         }
     }
@@ -957,10 +983,36 @@ extension AppService {
         isConfiguredSend = true
         finishedWaiters.forEach { $0.resume() }
         finishedWaiters.removeAll()
+        // Taken here, not in the task: there the state could include steps that ended after `.finished`.
+        let status = launchStatus
         Task {
-            await sendConfigurationFinished(status: [:])
+            await sendConfigurationFinished(status: status)
         }
         initialFlowStarted = false
+    }
+}
+
+// MARK: Launch steps
+extension AppService {
+    private var launchStatus: [String: String] {
+        var status = launchSteps.status
+        status["appsflyerSession"] = appsflyerSession.value
+        return status
+    }
+    
+    private func endLaunchStep(_ step: LaunchStep, error: Error?, of attempt: Int) {
+        launchSteps.end(step, error: error, of: attempt)
+    }
+    
+    /// Conversion data describe the install: a fact of the process.
+    private func conversionDataDidArrive() {
+        launchSteps.endForProcess(.appsflyerWeb2AppHandled, error: nil)
+        handlePossibleAttributionUpdate()
+    }
+
+    /// A failure holds only for the attempt it comes in: a later AppsFlyer start can still bring the data.
+    private func conversionDataDidFail(_ error: Error) {
+        launchSteps.end(.appsflyerWeb2AppHandled, error: error, of: launchSteps.attempt)
     }
 }
 
