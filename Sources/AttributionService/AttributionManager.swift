@@ -185,6 +185,27 @@ public actor AttributionManager {
         } else {
             udProcessor.savePurchaseData(details)
         }
+        checkAndSendAppTransaction()
+    }
+    
+    /// Not awaited by its callers: the purchase result for the Host app would otherwise wait for StoreKit and this request.
+    fileprivate func checkAndSendAppTransaction() {
+        guard udProcessor.getAppTransactionSent() == false,
+              udProcessor.getServerUserID() != nil,
+              let appsflyerID, appsflyerID.isEmpty == false,
+              let authorizationToken else {
+            return
+        }
+        
+        Task {
+            guard let appTransactionID = await dataProcessor.appTransactionID() else {
+                return
+            }
+            let parameters = AttributionAppTransactionRequestModel(appsflyerId: appsflyerID, appTransactionID: appTransactionID)
+            if await serverProcessor?.sendAppTransaction(parameters: parameters, authToken: authorizationToken) == true {
+                udProcessor.saveAppTransactionSent()
+            }
+        }
     }
     
     fileprivate func getCorrectUUID() -> String {
@@ -302,6 +323,8 @@ extension AttributionManager: AttributionManagerProtocol {
         let savedPurchase = udProcessor.getPurchaseData()
         await onInstallCompleted(installError)
         
+        // Before the saved purchase is sent, so the request does not wait for the purchase response; the purchase send checks again when it ends.
+        checkAndSendAppTransaction()
         if let userID, let savedPurchase {
             await formAndSendPurchase(userId: userID, details: savedPurchase)
         }

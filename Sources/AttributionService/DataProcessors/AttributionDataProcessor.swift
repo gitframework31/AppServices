@@ -67,6 +67,17 @@ class AttributionDataProcessor: AttributionDataProcessorProtocol {
         return AttributionDetails(details: ["token": attToken], attributionToken: attToken)
     }
     
+    func appTransactionID() async -> String? {
+        guard #available(iOS 16.0, *) else {
+            return nil
+        }
+        guard case .verified(let appTransaction) = try? await AppTransaction.shared,
+              appTransaction.appTransactionID.isEmpty == false else {
+            return nil
+        }
+        return appTransaction.appTransactionID
+    }
+    
     var storeCountry: String {
         if #available(iOS 13.0, *) {
             let country = SKPaymentQueue.default().storefront?.countryCode ?? ""

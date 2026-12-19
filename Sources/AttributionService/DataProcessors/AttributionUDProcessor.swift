@@ -11,6 +11,7 @@ class AttributionUDProcessor: AttributionUDProcessorProtocol {
     fileprivate let installResult = "ANALYTICS_INSTALL_RESULT"
     fileprivate let fcmTokenKey = "ANALYTICS_FCM_TOKEN"
     fileprivate let uniqueUserIDKey = "STORED_UUID_KEY"
+    fileprivate let appTransactionSentKey = "ANALYTICS_APP_TRANSACTION_SENT"
     
     func getUniqueUserID() -> String? {
         return userDefaults.string(forKey: uniqueUserIDKey)
@@ -100,6 +101,15 @@ class AttributionUDProcessor: AttributionUDProcessorProtocol {
     
     func deleteSavedPurchaseData() {
         userDefaults.removeObject(forKey: purchaseDataKey)
+        userDefaults.synchronize()
+    }
+    
+    func getAppTransactionSent() -> Bool {
+        return userDefaults.bool(forKey: appTransactionSentKey)
+    }
+    
+    func saveAppTransactionSent() {
+        userDefaults.set(true, forKey: appTransactionSentKey)
         userDefaults.synchronize()
     }
     

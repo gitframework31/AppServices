@@ -36,6 +36,12 @@ public class AttributionServerProcessor {
         return urlOrNil
     }
     
+    fileprivate var appTransactionURL: URL? {
+        let urlPath = "\(installServerURLPath)/app-transaction"
+        let urlOrNil = URL(string: urlPath)
+        return urlOrNil
+    }
+    
     fileprivate var session: URLSession {
         let config = URLSessionConfiguration.default
         config.waitsForConnectivity = true
@@ -151,6 +157,24 @@ extension AttributionServerProcessor: AttributionServerProcessorProtocol {
 
              return false
          }
+    }
+    
+    func sendAppTransaction(parameters: AttributionAppTransactionRequestModel, authToken: String) async -> Bool {
+        guard let url = appTransactionURL,
+              let jsonData = try? JSONEncoder().encode(parameters) else {
+            print("[AppServices] \n\n\nANALYTICS SEND ERROR\n\n\n")
+            return false
+        }
+        
+        let request = createRequest(url: url, body: jsonData, authToken: authToken)
+        
+        do {
+            _ = try await session.data(for: request)
+            return true
+        } catch {
+            handleServerError()
+            return false
+        }
     }
     
     func sendFCMToken(parameters: FCMTokenRequestModel, authToken: String,

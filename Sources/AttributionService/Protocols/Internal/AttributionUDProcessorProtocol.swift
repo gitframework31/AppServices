@@ -22,6 +22,9 @@ internal protocol AttributionUDProcessorProtocol {
     func getServerUserID() -> AttributionUserUUID?
     func saveServerUserID(_ id: AttributionUserUUID)
     
+    func getAppTransactionSent() -> Bool
+    func saveAppTransactionSent()
+
     func getFCMToken() -> String?
     func saveFCMToken(_ token: String)
 }

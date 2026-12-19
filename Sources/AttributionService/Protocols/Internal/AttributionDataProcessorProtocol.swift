@@ -10,6 +10,7 @@ internal protocol AttributionDataProcessorProtocol {
     var appVersion: String { get }
     var isAdTrackingEnabled: Bool { get }
     func attributionDetails() async -> AttributionDetails?
+    func appTransactionID() async -> String?
     var storeCountry: String { get }
     
     var receiptToken: String { get }
