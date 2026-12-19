@@ -182,7 +182,7 @@ public actor AppService {
             await analyticsManager?.configure(with: amplitudeDataSource)
         }
         
-        Task {
+        func configureAttribution(configuration: AppConfigurationProtocol) async {
             let facebookData = await AttributionFacebookModel(fbUserId: self.facebookManager?.getUserID() ?? "",
                                                               fbUserData: self.facebookManager?.userData ?? "",
                                                               fbAnonId: self.facebookManager?.anonUserID ?? "")
@@ -245,10 +245,16 @@ public actor AppService {
                     }
                 }
             }
+            
+            // After `FacebookManager()`, which the Facebook data are read from. Awaited: the install and tokens requests
+            // come after `configureID`, which waits for this task.
+            await configureAttribution(configuration: configuration)
         }
 
         if verifyTestEnvironment(envVariables: environmentVariables) {
             isConfigured = true
+            // `configureServices` does not run here, but a purchase still goes to `AttributionManager`, which needs its token.
+            Task { await configureAttribution(configuration: configuration) }
 
             if environmentVariables["xctest_remote_config_enabled"] != nil {
                 Task {

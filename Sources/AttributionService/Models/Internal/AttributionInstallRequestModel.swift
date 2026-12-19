@@ -12,6 +12,8 @@ internal struct AttributionInstallRequestModel: Codable {
     let storeCountry: String?
     let appsflyerId: String?
     let iosATT: UInt?
+    /// Optional: a request saved on the device before this field existed decodes without it.
+    let environment: String?
     let fb: FBFields?
     let sa: SAFields?
     

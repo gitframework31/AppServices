@@ -32,8 +32,9 @@ class AttributionDataProcessor: AttributionDataProcessorProtocol {
         return idfv.replacingCharacters(in: range...range, with: "F")
     }
     
+    /// The attribution server tells this package apart by the `appservices-` prefix.
     var sdkVersion: String {
-        return "2.3.3"
+        return "appservices-2.0.0"
     }
     
     var osVersion: String {

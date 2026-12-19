@@ -32,6 +32,7 @@ public actor AttributionManager {
     var authorizationToken: AttributionServerToken!
     var facebookData: AttributionFacebookModel? = nil
     var appsflyerID: String? = nil
+    var appEnvironment: String? = nil
     public var installError: Error? = nil
         
     fileprivate func validateToken(_ token: AttributionServerToken?) -> Bool {
@@ -89,6 +90,7 @@ public actor AttributionManager {
                                                         storeCountry: storeCountry,
                                                         appsflyerId: appsflyerID,
                                                         iosATT: status,
+                                                        environment: appEnvironment,
                                                         fb: fbFields, sa: saFields)
         return parameters
     }
@@ -213,7 +215,7 @@ public actor AttributionManager {
     }
     
     fileprivate func sendFCMToken(userId: String, fcmToken: String, localization: String, completion: @escaping (Bool) -> Void) {
-        let parameters = FCMTokenRequestModel(userId: userId, fcmToken: fcmToken, localization: localization)
+        let parameters = FCMTokenRequestModel(userId: userId, fcmToken: fcmToken, localization: localization, environment: appEnvironment)
         
         serverProcessor?.sendFCMToken(parameters: parameters,
                                    authToken: authorizationToken,
@@ -254,6 +256,7 @@ extension AttributionManager: AttributionManagerProtocol {
     public func configure(config: AttributionConfigData) async {
         self.facebookData = config.facebookData
         self.appsflyerID = config.appsflyerID
+        self.appEnvironment = config.appEnvironment
         authorizationToken = config.authToken
         
         serverProcessor = AttributionServerProcessor(installServerURLPath: config.installServerURLPath,
