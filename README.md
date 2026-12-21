@@ -249,6 +249,32 @@ if userInfo?.userSource == .test_premium {
 }
 ```
 
+### Do Not Sell or Share My Personal Information (CCPA)
+
+If your app has a "Do Not Sell or Share My Personal Information" switch, pass the user's choice to AppServices. The framework stores it, applies it at every launch, and returns it through `ccpaConsent`, so the app keeps no copy of its own.
+
+```swift
+// A switch changed: pass the state of every CCPA switch the app has, the call replaces both stored values
+func ccpaSwitchChanged(doNotSell: Bool, limitSensitiveInfo: Bool?) {
+    Task {
+        await AppService.shared.setCCPAConsent(CCPAConsent(doNotSellOrShare: doNotSell, limitSensitiveInfo: limitSensitiveInfo))
+    }
+}
+
+// The state to show
+let isDoNotSellOn = AppService.shared.ccpaConsent.doNotSellOrShare
+```
+
+While `doNotSellOrShare` is `true`, the framework tells each of these to stop passing the user's data to advertising partners:
+
+- **Firebase** - `ad_storage`, `ad_user_data` and `ad_personalization` are `denied`; `analytics_storage` stays `granted`. Otherwise all four are `granted`.
+- **AppsFlyer** - the SDK shares the data with no partner (`setSharingFilterForPartners(["all"])`).
+- **Attribution server** - the install request carries `"consent": {"doNotSellOrShare": true}`. Once the install is registered, changes go to the server one request at a time: changes made while a request is out wait for it, then only the latest value goes, and only if it differs from the one just sent. The server uses the field to stop its own sharing with ad partners.
+
+`setCCPAConsent(_:)` can be called before `startAppServices`: the start reads what is stored. Calling it again with the same `doNotSellOrShare` sends nothing. Until the first call `ccpaConsent` returns `doNotSellOrShare: false`. The choice is kept in `UserDefaults`, so it does not survive a reinstall. A change the attribution server has not confirmed yet stays on the device, and the framework sends it again later: in the same launch or in a following one.
+
+`CCPAConsent.limitSensitiveInfo` is for a "Limit the Use of My Sensitive Personal Information" switch; pass `nil` when the app has none. The framework only stores and returns it: it goes to no service.
+
 ### Service Status Monitoring
 
 ```swift

@@ -42,6 +42,12 @@ public class AttributionServerProcessor {
         return urlOrNil
     }
     
+    fileprivate var consentURL: URL? {
+        let urlPath = "\(installServerURLPath)/consent"
+        let urlOrNil = URL(string: urlPath)
+        return urlOrNil
+    }
+    
     fileprivate var session: URLSession {
         let config = URLSessionConfiguration.default
         config.waitsForConnectivity = true
@@ -171,6 +177,25 @@ extension AttributionServerProcessor: AttributionServerProcessorProtocol {
         do {
             _ = try await session.data(for: request)
             return true
+        } catch {
+            handleServerError()
+            return false
+        }
+    }
+    
+    func sendConsent(parameters: AttributionConsentRequestModel, authToken: String) async -> Bool {
+        guard let url = consentURL,
+              let jsonData = try? JSONEncoder().encode(parameters) else {
+            print("[AppServices] \n\n\nCONSENT SEND ERROR\n\n\n")
+            return false
+        }
+        
+        let request = createRequest(url: url, body: jsonData, authToken: authToken)
+        
+        do {
+            let (_, response) = try await waitingSession.data(for: request)
+            // The status is read, unlike in the other requests here: `true` deletes the saved value, so a response without 2xx must keep it.
+            return (response as? HTTPURLResponse).map { (200..<300).contains($0.statusCode) } ?? false
         } catch {
             handleServerError()
             return false

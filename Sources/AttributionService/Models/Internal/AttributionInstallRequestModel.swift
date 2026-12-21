@@ -16,6 +16,7 @@ internal struct AttributionInstallRequestModel: Codable {
     let environment: String?
     let fb: FBFields?
     let sa: SAFields?
+    var consent: AttributionConsentFields?
     
     internal struct FBFields: Codable {
         let userId: String

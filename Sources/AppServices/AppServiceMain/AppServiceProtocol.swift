@@ -42,6 +42,14 @@ public protocol AppServiceProtocol {
     func handleATTPermission(_ status: ATTrackingManager.AuthorizationStatus) async
     func handleNoInternetAlertWasShown() async
     
+    /// The user's CCPA choices, stored by the framework and applied at every start; `doNotSellOrShare` is `false` until `setCCPAConsent(_:)` is called.
+    var ccpaConsent: CCPAConsent { get }
+    
+    /// Replaces the stored choices: pass the state of every switch the app has. Can be called before `startAppServices`.
+    /// After the start, AppsFlyer and Firebase have the new value when this returns; the attribution server gets it later.
+    /// In a UI test run with `xctest_skip_config` the choices are only stored.
+    func setCCPAConsent(_ consent: CCPAConsent) async
+    
     func getDeepLinkInfo(timeout: Double) async throws -> AppfslyerConversionInfo?
 
     func purchase(_ offering: Offering, activeController: UIViewController?) async -> PurchaseResult?

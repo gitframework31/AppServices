@@ -34,6 +34,16 @@ public actor AppService {
         return SentryService.shared
     }
     
+    private static let ccpaConsentKey = "appservices.ccpaConsent"
+    
+    public nonisolated var ccpaConsent: CCPAConsent {
+        guard let data = UserDefaults.standard.data(forKey: AppService.ccpaConsentKey),
+              let consent = try? JSONDecoder().decode(CCPAConsent.self, from: data) else {
+            return CCPAConsent(doNotSellOrShare: false)
+        }
+        return consent
+    }
+    
     public func getUserInfo() -> UserInfo? {
         guard let data = UserDefaults.standard.data(forKey: "appservices.userAttrInfo"),
               let userInfo = try? JSONDecoder().decode(UserInfo.self, from: data) else {
@@ -71,6 +81,7 @@ public actor AppService {
     private var isChinaDelayOver = false
     private var chinaDelayWaiters: [CheckedContinuation<Void, Never>] = []
     private var installRequestTask: Task<Void, Never>?
+    private var doNotSellChangeTask: Task<Void, Never>?
     private var hasInstallRequestEnded = false
     private var launchSteps = LaunchSteps()
     private var appsflyerSession = AppsflyerSessionStatus()
@@ -165,7 +176,8 @@ public actor AppService {
         }
         
         // Conversion data can come when no read of attribution is waiting for them, so each successful arrival starts a Repeat read.
-        appsflyerManager = AppfslyerManager(config: configuration.appsflyerConfig) { [weak self] in
+        appsflyerManager = AppfslyerManager(config: configuration.appsflyerConfig,
+                                            doNotSellOrShare: ccpaConsent.doNotSellOrShare) { [weak self] in
             await self?.conversionDataDidArrive()
         } onConversionDataFailed: { [weak self] error in
             await self?.conversionDataDidFail(error)
@@ -202,13 +214,15 @@ public actor AppService {
                                                                  appsflyerID: appsflyerToken,
                                                                  appEnvironment: AppEnvironment.current.rawValue,
                                                                  facebookData: facebookData,
-                                                                 tokensPath: tokensPath)
+                                                                 tokensPath: tokensPath,
+                                                                 doNotSellOrShare: ccpaConsent.doNotSellOrShare)
             
             await AttributionManager.shared.configure(config: attributionConfiguration)
         }
         
         func configureServices(configuration: AppConfigurationProtocol) async {
             firebaseManager = await FirebaseService.shared
+            await firebaseManager?.setDoNotSellOrShare(ccpaConsent.doNotSellOrShare)
             sentryManager = SentryService.shared
             
             if let sentryDataSource = configuration.sentryConfigDataSource {
@@ -629,8 +643,39 @@ public actor AppService {
     }
 
     /// Facebook and the other managers exist only once the services are configured.
+    /// Returns at once before the start and on the test-environment path: there is no such task there.
     private func waitUntilServicesConfigured() async {
         await servicesConfigurationTask?.value
+    }
+    
+    /// Changes of Do Not Sell are applied one after another: side by side they could leave AppsFlyer, Firebase and the attribution manager with different values.
+    func storeAndApplyCCPAConsent(_ consent: CCPAConsent) async {
+        // Before the first await: the start and a concurrent call must read the new value.
+        let doNotSellOrShare = consent.doNotSellOrShare
+        let isDoNotSellChanged = doNotSellOrShare != ccpaConsent.doNotSellOrShare
+        if let data = try? JSONEncoder().encode(consent) {
+            UserDefaults.standard.set(data, forKey: AppService.ccpaConsentKey)
+        }
+        guard isDoNotSellChanged else { return }
+        
+        // Nil before the start and with `xctest_skip_config`: the start applies the stored value.
+        let areServicesStarted = servicesConfigurationTask != nil
+        let previous = doNotSellChangeTask
+        let change = Task {
+            await previous?.value
+            if areServicesStarted {
+                // `AttributionManager.configure` sets the value the start read: a change saved before it could be replaced by an older one.
+                await waitUntilServicesConfigured()
+            }
+            // Also before the start: with the install registered earlier, no install request would carry the change to the server.
+            await AttributionManager.shared.saveDoNotSellOrShareChange(doNotSellOrShare)
+            guard areServicesStarted else { return }
+            await appsflyerManager?.setDoNotSellOrShare(doNotSellOrShare)
+            await firebaseManager?.setDoNotSellOrShare(doNotSellOrShare)
+            await AttributionManager.shared.sendSavedConsent()
+        }
+        doNotSellChangeTask = change
+        await change.value
     }
 
     /// Also after a failed load. The manager keeps a single load callback: a second `configure` call would replace it.

@@ -16,6 +16,8 @@ public final class FirebaseService {
     private var internal_fcmToken: String?
     private var userId: String = ""
     private var messagingDelegate: FirebaseMessagingDelegate!
+    // On the main actor, where the Firebase calls run: `configure(id:)` cannot apply an older value after a change.
+    @MainActor private var doNotSellOrShare = false
     
     public var fcmToken: String? {
         internal_fcmToken
@@ -32,10 +34,29 @@ public final class FirebaseService {
         
         await MainActor.run {
             FirebaseApp.configure()
+            // Before `Firebase Init`, so the event goes with this consent.
+            applyConsent()
             Analytics.logEvent("Firebase Init", parameters: nil)
             Analytics.setUserID(id)
             Messaging.messaging().delegate = delegate
         }
+    }
+    
+    @MainActor package func setDoNotSellOrShare(_ isOn: Bool) {
+        doNotSellOrShare = isOn
+        if FirebaseApp.app() != nil {
+            applyConsent()
+        }
+    }
+    
+    @MainActor private func applyConsent() {
+        let advertisingConsent: ConsentStatus = doNotSellOrShare ? .denied : .granted
+        Analytics.setConsent([
+            .adStorage: advertisingConsent,
+            .adUserData: advertisingConsent,
+            .adPersonalization: advertisingConsent,
+            .analyticsStorage: .granted
+        ])
     }
     
     public func registerForRemoteNotifications(deviceToken: Data) async {

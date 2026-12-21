@@ -25,6 +25,10 @@ internal protocol AttributionUDProcessorProtocol {
     func getAppTransactionSent() -> Bool
     func saveAppTransactionSent()
 
+    func getConsentData() -> AttributionConsentFields?
+    func saveConsentData(_ data: AttributionConsentFields)
+    func deleteSavedConsentData()
+    
     func getFCMToken() -> String?
     func saveFCMToken(_ token: String)
 }

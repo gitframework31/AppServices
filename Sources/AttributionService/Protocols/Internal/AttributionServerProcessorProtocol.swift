@@ -10,6 +10,8 @@ internal protocol AttributionServerProcessorProtocol {
                                isBackgroundSession: Bool) async -> Bool
     func sendAppTransaction(parameters: AttributionAppTransactionRequestModel,
                             authToken: AttributionServerToken) async -> Bool
+    func sendConsent(parameters: AttributionConsentRequestModel,
+                     authToken: AttributionServerToken) async -> Bool
     func sendFCMToken(parameters: FCMTokenRequestModel,
                       authToken: AttributionServerToken,
                       isBackgroundSession: Bool,

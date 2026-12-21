@@ -72,6 +72,7 @@ public actor AppfslyerManager: NSObject {
     private var isCollbackReceived = false
     public var deeplinkError: Error? = nil
     private var storedConversionInfo: AppfslyerConversionInfo?
+    private var doNotSellOrShare: Bool
     private let onConversionDataReceived: @Sendable () async -> Void
     private let onConversionDataFailed: @Sendable (Error) async -> Void
     
@@ -99,19 +100,22 @@ public actor AppfslyerManager: NSObject {
     
     /// `onConversionDataReceived` runs at the end of every successful conversion data callback.
     public init(config: AppsflyerConfigurationData, onConversionDataReceived: @escaping @Sendable () async -> Void = {}) {
-        self.init(config: config, onConversionDataReceived: onConversionDataReceived, onConversionDataFailed: { _ in })
+        self.init(config: config, doNotSellOrShare: false, onConversionDataReceived: onConversionDataReceived, onConversionDataFailed: { _ in })
     }
     
     /// `onConversionDataFailed` runs at the end of every failed conversion data callback.
     package init(config: AppsflyerConfigurationData,
+                 doNotSellOrShare: Bool,
                  onConversionDataReceived: @escaping @Sendable () async -> Void,
                  onConversionDataFailed: @escaping @Sendable (Error) async -> Void) {
+        self.doNotSellOrShare = doNotSellOrShare
         self.onConversionDataReceived = onConversionDataReceived
         self.onConversionDataFailed = onConversionDataFailed
         super.init()
         AppsFlyerLib.shared().appsFlyerDevKey = config.appsFlyerDevKey
         AppsFlyerLib.shared().appleAppID = config.appleAppID
         AppsFlyerLib.shared().delegate = self
+        AppsFlyerLib.shared().setSharingFilterForPartners(Self.sharingFilter(doNotSellOrShare))
 #if DEBUG
         AppsFlyerLib.shared().isDebug = true
 #else
@@ -147,6 +151,15 @@ public actor AppfslyerManager: NSObject {
         }
         return appsFlyerProperties
     }
+    
+    /// `nil` clears the filter, `["all"]` covers every current and future partner.
+    private static func sharingFilter(_ doNotSellOrShare: Bool) -> [String]? {
+        return doNotSellOrShare ? ["all"] : nil
+    }
+    
+    private func applySharingFilter() {
+        AppsFlyerLib.shared().setSharingFilterForPartners(Self.sharingFilter(doNotSellOrShare))
+    }
 }
 
 extension AppfslyerManager: AppfslyerManagerProtocol {
@@ -180,7 +193,13 @@ extension AppfslyerManager: AppfslyerManagerProtocol {
     }
     
     public func startAppsflyer() async throws {
+        applySharingFilter()
         try await AppsFlyerLib.shared().start()
+    }
+    
+    public func setDoNotSellOrShare(_ isOn: Bool) {
+        doNotSellOrShare = isOn
+        applySharingFilter()
     }
     
     public func logTrialPurchase() {

@@ -33,6 +33,8 @@ public actor AttributionManager {
     var facebookData: AttributionFacebookModel? = nil
     var appsflyerID: String? = nil
     var appEnvironment: String? = nil
+    var doNotSellOrShare = false
+    private var sendingConsent: AttributionConsentFields? = nil
     public var installError: Error? = nil
         
     fileprivate func validateToken(_ token: AttributionServerToken?) -> Bool {
@@ -91,8 +93,13 @@ public actor AttributionManager {
                                                         appsflyerId: appsflyerID,
                                                         iosATT: status,
                                                         environment: appEnvironment,
-                                                        fb: fbFields, sa: saFields)
+                                                        fb: fbFields, sa: saFields,
+                                                        consent: currentConsent)
         return parameters
+    }
+    
+    private var currentConsent: AttributionConsentFields? {
+        doNotSellOrShare ? AttributionConsentFields(doNotSellOrShare: true) : nil
     }
     
     fileprivate func sendInstallData(_ data: AttributionInstallRequestModel, authToken: AttributionServerToken) async -> AttributionManagerResult? {
@@ -174,6 +181,7 @@ public actor AttributionManager {
         udProcessor.saveInstallResult(attrResult)
         udProcessor.saveServerUserID(uuid)
         udProcessor.deleteSavedInstallData()
+        installConsentDidReachServer(parameters.consent)
         
         return attrResult
     }
@@ -205,6 +213,47 @@ public actor AttributionManager {
             if await serverProcessor?.sendAppTransaction(parameters: parameters, authToken: authorizationToken) == true {
                 udProcessor.saveAppTransactionSent()
             }
+        }
+    }
+    
+    /// One request at a time, so the server gets the values in the order they were saved.
+    /// Not awaited by its callers: without network the request waits for it.
+    package func sendSavedConsent() {
+        guard sendingConsent == nil,
+              validateInstallAttributed() != nil,
+              serverProcessor != nil,
+              let authorizationToken,
+              let appsflyerID, appsflyerID.isEmpty == false,
+              let consent = udProcessor.getConsentData() else {
+            return
+        }
+        
+        sendingConsent = consent
+        let parameters = AttributionConsentRequestModel(appsflyerId: appsflyerID, consent: consent)
+        Task {
+            let isDelivered = await serverProcessor?.sendConsent(parameters: parameters, authToken: authorizationToken) ?? false
+            consentRequestDidEnd(isDelivered: isDelivered)
+        }
+    }
+    
+    fileprivate func consentRequestDidEnd(isDelivered: Bool) {
+        let sentConsent = sendingConsent
+        sendingConsent = nil
+        
+        if udProcessor.getConsentData() != sentConsent {
+            sendSavedConsent()
+        } else if isDelivered {
+            udProcessor.deleteSavedConsentData()
+        }
+    }
+    
+    fileprivate func installConsentDidReachServer(_ consent: AttributionConsentFields?) {
+        guard sendingConsent == nil else { return }
+        
+        if udProcessor.getConsentData() == consent {
+            udProcessor.deleteSavedConsentData()
+        } else {
+            sendSavedConsent()
         }
     }
     
@@ -278,6 +327,7 @@ extension AttributionManager: AttributionManagerProtocol {
         self.facebookData = config.facebookData
         self.appsflyerID = config.appsflyerID
         self.appEnvironment = config.appEnvironment
+        doNotSellOrShare = config.doNotSellOrShare
         authorizationToken = config.authToken
         
         serverProcessor = AttributionServerProcessor(installServerURLPath: config.installServerURLPath,
@@ -308,10 +358,13 @@ extension AttributionManager: AttributionManagerProtocol {
         
         var installResult: AttributionManagerResult? = nil
         var userID = validateInstallAttributed()
+        let wasRegistered = userID != nil
         if userID == nil {
-            let installData: AttributionInstallRequestModel
+            var installData: AttributionInstallRequestModel
             if let savedInstallData = udProcessor.getInstallData() {
                 installData = savedInstallData
+                // Without it the server would get the Do Not Sell choice of the launch that saved the request.
+                installData.consent = currentConsent
             } else {
                 installData = await collectInstallData()
             }
@@ -325,6 +378,10 @@ extension AttributionManager: AttributionManagerProtocol {
         
         // Before the saved purchase is sent, so the request does not wait for the purchase response; the purchase send checks again when it ends.
         checkAndSendAppTransaction()
+        // A new install already handled its consent in `handleSendInstallResponse`.
+        if wasRegistered {
+            sendSavedConsent()
+        }
         if let userID, let savedPurchase {
             await formAndSendPurchase(userId: userID, details: savedPurchase)
         }
@@ -338,6 +395,12 @@ extension AttributionManager: AttributionManagerProtocol {
         }
         
         await checkAndSendPurchase(data)
+    }
+    
+    /// Only for a value that differs from the previous one: a user who never turned Do Not Sell on must send no Do Not Sell field.
+    package func saveDoNotSellOrShareChange(_ isOn: Bool) {
+        doNotSellOrShare = isOn
+        udProcessor.saveConsentData(AttributionConsentFields(doNotSellOrShare: isOn))
     }
     
 }

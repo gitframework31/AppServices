@@ -42,6 +42,10 @@ extension AppService: AppServiceProtocol {
         handledNoInternetAlert = true
     }
     
+    public func setCCPAConsent(_ consent: CCPAConsent) async {
+        await storeAndApplyCCPAConsent(consent)
+    }
+    
     public func startAmplitudeSessionReplay() async {
         await self.analyticsManager?.startAmplitudeSessionReplay()
     }
