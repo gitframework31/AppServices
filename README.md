@@ -85,6 +85,7 @@ struct AppCoreConfiguration: AppConfigurationProtocol {
     var amplitudeDataSource: any AnalyticsConfigurationProtocol = AppAnalyticsDataSource()
     var useDefaultATTRequest = true
     var paywallDataSource: any AppPaywallDataProtocol = AppPaywallDataSource()
+    var ccpaConsent: CCPAConsent { PrivacySettings.ccpaConsent }   // see "Do Not Sell or Share My Personal Information (CCPA)"
 }
 ```
 
@@ -251,18 +252,24 @@ if userInfo?.userSource == .test_premium {
 
 ### Do Not Sell or Share My Personal Information (CCPA)
 
-If your app has a "Do Not Sell or Share My Personal Information" switch, pass the user's choice to AppServices. The framework stores it, applies it at every launch, and returns it through `ccpaConsent`, so the app keeps no copy of its own.
+If your app has a "Do Not Sell or Share My Personal Information" switch, the app saves the user's choice itself and gives it to AppServices: the launch value through `ccpaConsent` of the configuration, at every launch, and a change while the app runs through `setCCPAConsent(_:)`.
 
 ```swift
-// A switch changed: pass the state of every CCPA switch the app has, the call replaces both stored values
-func ccpaSwitchChanged(doNotSell: Bool, limitSensitiveInfo: Bool?) {
-    Task {
-        await AppService.shared.setCCPAConsent(CCPAConsent(doNotSellOrShare: doNotSell, limitSensitiveInfo: limitSensitiveInfo))
+// The app keeps the choice where it wants; here, in UserDefaults
+enum PrivacySettings {
+    static var ccpaConsent: CCPAConsent {
+        CCPAConsent(doNotSellOrShare: UserDefaults.standard.bool(forKey: "doNotSell"),
+                    limitSensitiveInfo: UserDefaults.standard.object(forKey: "limitSensitiveInfo") as? Bool)
     }
 }
 
-// The state to show
-let isDoNotSellOn = AppService.shared.ccpaConsent.doNotSellOrShare
+// A switch changed: save the choice, then pass the state of every CCPA switch the app has.
+// Keep the switches disabled until this returns: calls from separate tasks can reach AppServices in another order.
+func ccpaSwitchChanged(doNotSell: Bool, limitSensitiveInfo: Bool?) async {
+    UserDefaults.standard.set(doNotSell, forKey: "doNotSell")
+    UserDefaults.standard.set(limitSensitiveInfo, forKey: "limitSensitiveInfo")
+    await AppService.shared.setCCPAConsent(CCPAConsent(doNotSellOrShare: doNotSell, limitSensitiveInfo: limitSensitiveInfo))
+}
 ```
 
 While `doNotSellOrShare` is `true`, the framework tells each of these to stop passing the user's data to advertising partners:
@@ -271,9 +278,13 @@ While `doNotSellOrShare` is `true`, the framework tells each of these to stop pa
 - **AppsFlyer** - the SDK shares the data with no partner (`setSharingFilterForPartners(["all"])`).
 - **Attribution server** - the install request carries `"consent": {"doNotSellOrShare": true}`. Once the install is registered, changes go to the server one request at a time: changes made while a request is out wait for it, then only the latest value goes, and only if it differs from the one just sent. The server uses the field to stop its own sharing with ad partners.
 
-`setCCPAConsent(_:)` can be called before `startAppServices`: the start reads what is stored. Calling it again with the same `doNotSellOrShare` sends nothing. Until the first call `ccpaConsent` returns `doNotSellOrShare: false`. The choice is kept in `UserDefaults`, so it does not survive a reinstall. A change the attribution server has not confirmed yet stays on the device, and the framework sends it again later: in the same launch or in a following one.
+`ccpaConsent` defaults to `doNotSellOrShare: false`. A change passed to `setCCPAConsent(_:)` applies until the app is terminated; the next launch starts with what `ccpaConsent` returns. Once the install is registered, changing the launch configuration alone does not update the attribution server, so pass every change of the user's choice to `setCCPAConsent(_:)`.
 
-`CCPAConsent.limitSensitiveInfo` is for a "Limit the Use of My Sensitive Personal Information" switch; pass `nil` when the app has none. The framework only stores and returns it: it goes to no service.
+Call `setCCPAConsent(_:)` only after `startAppServices` has returned: the `AppDelegate` example above starts it in a `Task`, and a call from another `Task` can come first. Such a call is ignored, and in a Debug build it stops the app. In UI tests launched with `xctest_skip_config` every call is ignored, without the stop.
+
+A call with the `doNotSellOrShare` the framework already has (the launch value or the last change) sends nothing to the attribution server. A change the server has not confirmed yet stays on the device, and the framework sends it again later: in the same launch or in a following one.
+
+`CCPAConsent.limitSensitiveInfo` is for a "Limit the Use of My Sensitive Personal Information" switch; pass `nil` when the app has none. The framework accepts it and passes it to no service.
 
 ### Service Status Monitoring
 

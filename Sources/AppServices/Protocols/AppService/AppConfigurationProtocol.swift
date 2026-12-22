@@ -13,6 +13,10 @@ public protocol AppConfigurationProtocol {
     var configurationTimeout: Int { get }
     var attServerData: any AttributionDataProtocol { get }
     var sentryConfigDataSource: (any SentryDataSourceProtocol)? { get }
+    /// The user's CCPA choices at launch. Save them in the app and return them here at every launch: a change passed to
+    /// `setCCPAConsent(_:)` lasts at most until the app is terminated. Call that method only after `startAppServices` has
+    /// returned.
+    var ccpaConsent: CCPAConsent { get }
 }
 
 public extension AppConfigurationProtocol {
@@ -20,6 +24,10 @@ public extension AppConfigurationProtocol {
     
     var configurationTimeout: Int {
         return 6
+    }
+    
+    var ccpaConsent: CCPAConsent {
+        return CCPAConsent(doNotSellOrShare: false, limitSensitiveInfo: nil)
     }
     
     var appsflyerConfig: AppsflyerConfigurationData {

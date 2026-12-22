@@ -1,10 +1,10 @@
 
 import Foundation
 
-public struct CCPAConsent: Codable, Equatable, Sendable {
+public struct CCPAConsent: Equatable, Sendable {
     public let doNotSellOrShare: Bool
     /// `nil` when the app has no "Limit the Use of My Sensitive Personal Information" switch.
-    /// Only stored and returned: it goes to no service and changes nothing in the framework.
+    /// The framework accepts it and passes it to no service.
     public let limitSensitiveInfo: Bool?
     
     public init(doNotSellOrShare: Bool, limitSensitiveInfo: Bool? = nil) {

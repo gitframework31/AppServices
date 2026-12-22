@@ -218,7 +218,7 @@ public actor AttributionManager {
     
     /// One request at a time, so the server gets the values in the order they were saved.
     /// Not awaited by its callers: without network the request waits for it.
-    package func sendSavedConsent() {
+    fileprivate func sendSavedConsent() {
         guard sendingConsent == nil,
               validateInstallAttributed() != nil,
               serverProcessor != nil,
@@ -397,10 +397,12 @@ extension AttributionManager: AttributionManagerProtocol {
         await checkAndSendPurchase(data)
     }
     
-    /// Only for a value that differs from the previous one: a user who never turned Do Not Sell on must send no Do Not Sell field.
-    package func saveDoNotSellOrShareChange(_ isOn: Bool) {
+    /// A request only on a change, so a user who never turned Do Not Sell on sends no Do Not Sell field.
+    package func setDoNotSellOrShare(_ isOn: Bool) {
+        guard doNotSellOrShare != isOn else { return }
         doNotSellOrShare = isOn
         udProcessor.saveConsentData(AttributionConsentFields(doNotSellOrShare: isOn))
+        sendSavedConsent()
     }
     
 }
