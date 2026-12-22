@@ -704,9 +704,11 @@ public actor AppService {
         }
     }
 
-    /// Outside China the First read is ready only once the install request has ended, also when AppsFlyer named a network: only the server's answer says whether the install is IPAT.
+    /// On a First launch outside China the First read is ready only once the install request has ended, also when AppsFlyer named a network: only the server's answer says whether the install is IPAT.
     private func isFirstReadReady() async -> Bool {
         guard isRemoteConfigLoaded else { return false }
+        // A Repeat launch waits for the load alone: the install request and new conversion data come only after the ATT answer, which `.finished` does not wait for there.
+        guard configuration?.appSettings.isFirstLaunch == true else { return true }
         if await appsflyerManager?.hasConversionDataBeenReceived() == false { return false }
         // On a First launch in China `reconfigure` starts the install request only after the First read: a wait for it would last until the timeout.
         return hasInstallRequestEnded || AppEnvironment.isChina
@@ -717,8 +719,8 @@ public actor AppService {
         await withCheckedContinuation { remoteConfigLoadWaiters.append($0) }
     }
 
-    private var canWaitForFirstLaunchData: Bool {
-        configuration?.appSettings.isFirstLaunch == true && hasConfigurationTimedOut == false && isConfiguredSend == false
+    private var canDelayFinished: Bool {
+        hasConfigurationTimedOut == false && isConfiguredSend == false
     }
 
     private func remoteConfigUpdateDidEnd(error: Error?, isFirstRead: Bool, of attempt: Int) {
@@ -736,7 +738,7 @@ public actor AppService {
     /// On a First launch, waits for the Remote Config update the First read started, so a successful one has its values in before `.finished`.
     /// Returns also when it failed or the configuration timed out; at once on a Repeat launch, with no such update in flight, or once `.finished` is out.
     private func waitForRemoteConfigUpdateOfFirstRead() async {
-        guard canWaitForFirstLaunchData, isFirstReadRemoteConfigUpdateInFlight else { return }
+        guard configuration?.appSettings.isFirstLaunch == true, canDelayFinished, isFirstReadRemoteConfigUpdateInFlight else { return }
         await withCheckedContinuation { firstReadRemoteConfigUpdateWaiters.append($0) }
     }
 
@@ -964,11 +966,12 @@ extension AppService {
         }
     }
 
-    /// Returns also when the read is not ready: on a Repeat launch, at the configuration timeout and once `.finished` is out.
+    /// Returns also when the read is not ready: at the configuration timeout and once `.finished` is out.
+    /// With no ATT answer there is no timer: on a Repeat launch only the end of the load ends the wait.
     /// Before the timeout the load ends first, so its response does not replace the values of the First read's Remote Config update.
     private func waitUntilFirstReadIsReady() async {
-        guard canWaitForFirstLaunchData else { return }
-        // Poll without a separate timeout so the configuration timer remains the only limit: it cancels this task.
+        guard canDelayFinished else { return }
+        // Poll without a timeout of its own: the configuration timer cancels this task.
         // Ending the waiters of `waitUntilRemoteConfigLoaded()` instead would let the install request go before the load.
         let wait = Task {
             while Task.isCancelled == false, await isFirstReadReady() == false {
