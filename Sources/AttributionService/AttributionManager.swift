@@ -34,6 +34,7 @@ public actor AttributionManager {
     var appsflyerID: String? = nil
     var appEnvironment: String? = nil
     var doNotSellOrShare = false
+    private var adConsent: (isAdUserDataGranted: Bool, isAdPersonalizationGranted: Bool)? = nil
     private var sendingConsent: AttributionConsentFields? = nil
     public var installError: Error? = nil
         
@@ -99,7 +100,8 @@ public actor AttributionManager {
     }
     
     private var currentConsent: AttributionConsentFields? {
-        doNotSellOrShare ? AttributionConsentFields(doNotSellOrShare: true) : nil
+        guard adConsent != nil || doNotSellOrShare else { return nil }
+        return AttributionConsentFields(adConsent: adConsent, doNotSellOrShare: doNotSellOrShare ? true : nil)
     }
     
     fileprivate func sendInstallData(_ data: AttributionInstallRequestModel, authToken: AttributionServerToken) async -> AttributionManagerResult? {
@@ -328,6 +330,7 @@ extension AttributionManager: AttributionManagerProtocol {
         self.appsflyerID = config.appsflyerID
         self.appEnvironment = config.appEnvironment
         doNotSellOrShare = config.doNotSellOrShare
+        adConsent = config.adConsent
         authorizationToken = config.authToken
         
         serverProcessor = AttributionServerProcessor(installServerURLPath: config.installServerURLPath,
@@ -363,7 +366,7 @@ extension AttributionManager: AttributionManagerProtocol {
             var installData: AttributionInstallRequestModel
             if let savedInstallData = udProcessor.getInstallData() {
                 installData = savedInstallData
-                // Without it the server would get the Do Not Sell choice of the launch that saved the request.
+                // Without it the server would get the consent of the launch that saved the request.
                 installData.consent = currentConsent
             } else {
                 installData = await collectInstallData()
@@ -401,7 +404,15 @@ extension AttributionManager: AttributionManagerProtocol {
     package func setDoNotSellOrShare(_ isOn: Bool) {
         guard doNotSellOrShare != isOn else { return }
         doNotSellOrShare = isOn
-        udProcessor.saveConsentData(AttributionConsentFields(doNotSellOrShare: isOn))
+        udProcessor.saveConsentData(AttributionConsentFields(adConsent: adConsent, doNotSellOrShare: isOn))
+        sendSavedConsent()
+    }
+    
+    package func setAdConsent(isAdUserDataGranted: Bool, isAdPersonalizationGranted: Bool) {
+        adConsent = (isAdUserDataGranted, isAdPersonalizationGranted)
+        // Replaces the queued value, so a Do Not Sell value not delivered yet goes with the answer.
+        let doNotSell = doNotSellOrShare ? true : udProcessor.getConsentData()?.doNotSellOrShare
+        udProcessor.saveConsentData(AttributionConsentFields(adConsent: adConsent, doNotSellOrShare: doNotSell))
         sendSavedConsent()
     }
     

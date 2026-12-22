@@ -43,7 +43,11 @@ extension AppService: AppServiceProtocol {
     }
     
     public func setCCPAConsent(_ consent: CCPAConsent) async {
-        await applyCCPAConsent(consent)
+        await applyConsentChange(.doNotSellOrShare(consent.doNotSellOrShare))
+    }
+
+    public func setGDPRConsent(_ consent: GDPRConsent) async {
+        await applyConsentChange(.adConsent(consent))
     }
     
     public func startAmplitudeSessionReplay() async {

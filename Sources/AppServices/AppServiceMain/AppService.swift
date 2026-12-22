@@ -71,7 +71,7 @@ public actor AppService {
     private var isChinaDelayOver = false
     private var chinaDelayWaiters: [CheckedContinuation<Void, Never>] = []
     private var installRequestTask: Task<Void, Never>?
-    private var doNotSellChangeTask: Task<Void, Never>?
+    private var consentChangeTask: Task<Void, Never>?
     private var hasInstallRequestEnded = false
     private var launchSteps = LaunchSteps()
     private var appsflyerSession = AppsflyerSessionStatus()
@@ -161,6 +161,8 @@ public actor AppService {
         // Read once: the app may compute it from its own storage, and a value read again later could already be the one
         // a following `setCCPAConsent(_:)` brings; the attribution manager would then see no change and send nothing.
         let launchDoNotSellOrShare = configuration.ccpaConsent.doNotSellOrShare
+        // Read once too, so AppsFlyer, Firebase and the attribution manager start with the same ad consent.
+        let launchAdConsent = configuration.gdprConsent
         
         purchaseManager = SubscriptionManager.shared
         
@@ -171,7 +173,8 @@ public actor AppService {
         
         // Conversion data can come when no read of attribution is waiting for them, so each successful arrival starts a Repeat read.
         appsflyerManager = AppfslyerManager(config: configuration.appsflyerConfig,
-                                            doNotSellOrShare: launchDoNotSellOrShare) { [weak self] in
+                                            doNotSellOrShare: launchDoNotSellOrShare,
+                                            adConsent: launchAdConsent.map { ($0.isAdUserDataGranted, $0.isAdPersonalizationGranted) }) { [weak self] in
             await self?.conversionDataDidArrive()
         } onConversionDataFailed: { [weak self] error in
             await self?.conversionDataDidFail(error)
@@ -209,7 +212,8 @@ public actor AppService {
                                                                  appEnvironment: AppEnvironment.current.rawValue,
                                                                  facebookData: facebookData,
                                                                  tokensPath: tokensPath,
-                                                                 doNotSellOrShare: launchDoNotSellOrShare)
+                                                                 doNotSellOrShare: launchDoNotSellOrShare,
+                                                                 adConsent: launchAdConsent.map { ($0.isAdUserDataGranted, $0.isAdPersonalizationGranted) })
             
             await AttributionManager.shared.configure(config: attributionConfiguration)
         }
@@ -217,6 +221,10 @@ public actor AppService {
         func configureServices(configuration: AppConfigurationProtocol) async {
             firebaseManager = await FirebaseService.shared
             await firebaseManager?.setDoNotSellOrShare(launchDoNotSellOrShare)
+            if let launchAdConsent {
+                await firebaseManager?.setAdConsent(isAdUserDataGranted: launchAdConsent.isAdUserDataGranted,
+                                                    isAdPersonalizationGranted: launchAdConsent.isAdPersonalizationGranted)
+            }
             sentryManager = SentryService.shared
             
             if let sentryDataSource = configuration.sentryConfigDataSource {
@@ -642,26 +650,46 @@ public actor AppService {
         await servicesConfigurationTask?.value
     }
     
-    /// Changes of Do Not Sell are applied one after another: side by side they could leave AppsFlyer, Firebase and the attribution manager with different values.
-    func applyCCPAConsent(_ consent: CCPAConsent) async {
+    enum ConsentChange {
+        case doNotSellOrShare(Bool)
+        case adConsent(GDPRConsent)
+    }
+    
+    /// One chain for both consents: side by side, changes could leave AppsFlyer, Firebase and the attribution manager
+    /// with different values or reorder the /consent requests.
+    func applyConsentChange(_ change: ConsentChange) async {
         // Ahead of the `isConfigured` check, so a UI test run never stops here; it must not send /consent or leave a test value for a later launch.
         guard ProcessInfo.processInfo.environment["xctest_skip_config"] == nil else { return }
         guard isConfigured else {
-            assertionFailure("Set the launch value through AppConfigurationProtocol.ccpaConsent: setCCPAConsent(_:) applies only changes made after startAppServices has returned.")
+            switch change {
+            case .doNotSellOrShare:
+                assertionFailure("Set the launch value through AppConfigurationProtocol.ccpaConsent: setCCPAConsent(_:) applies only changes made after startAppServices has returned.")
+            case .adConsent:
+                assertionFailure("Set the launch value through AppConfigurationProtocol.gdprConsent: setGDPRConsent(_:) applies only changes made after startAppServices has returned.")
+            }
             return
         }
-        let doNotSellOrShare = consent.doNotSellOrShare
-        let previous = doNotSellChangeTask
-        let change = Task {
+        let previous = consentChangeTask
+        let task = Task {
             await previous?.value
             // `configureServices` gives Firebase and the attribution manager the launch value: a change applied before it would be lost or replaced.
             await waitUntilServicesConfigured()
-            await appsflyerManager?.setDoNotSellOrShare(doNotSellOrShare)
-            await firebaseManager?.setDoNotSellOrShare(doNotSellOrShare)
-            await AttributionManager.shared.setDoNotSellOrShare(doNotSellOrShare)
+            switch change {
+            case .doNotSellOrShare(let isOn):
+                await appsflyerManager?.setDoNotSellOrShare(isOn)
+                await firebaseManager?.setDoNotSellOrShare(isOn)
+                await AttributionManager.shared.setDoNotSellOrShare(isOn)
+            case .adConsent(let consent):
+                await appsflyerManager?.setAdConsent(isAdUserDataGranted: consent.isAdUserDataGranted,
+                                                     isAdPersonalizationGranted: consent.isAdPersonalizationGranted)
+                await firebaseManager?.setAdConsent(isAdUserDataGranted: consent.isAdUserDataGranted,
+                                                    isAdPersonalizationGranted: consent.isAdPersonalizationGranted)
+                await AttributionManager.shared.setAdConsent(isAdUserDataGranted: consent.isAdUserDataGranted,
+                                                             isAdPersonalizationGranted: consent.isAdPersonalizationGranted)
+            }
         }
-        doNotSellChangeTask = change
-        await change.value
+        consentChangeTask = task
+        await task.value
     }
 
     /// Also after a failed load. The manager keeps a single load callback: a second `configure` call would replace it.

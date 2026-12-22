@@ -86,6 +86,7 @@ struct AppCoreConfiguration: AppConfigurationProtocol {
     var useDefaultATTRequest = true
     var paywallDataSource: any AppPaywallDataProtocol = AppPaywallDataSource()
     var ccpaConsent: CCPAConsent { PrivacySettings.ccpaConsent }   // see "Do Not Sell or Share My Personal Information (CCPA)"
+    var gdprConsent: GDPRConsent? { PrivacySettings.gdprConsent }  // see "Ad Consent (GDPR)"
 }
 ```
 
@@ -274,9 +275,9 @@ func ccpaSwitchChanged(doNotSell: Bool, limitSensitiveInfo: Bool?) async {
 
 While `doNotSellOrShare` is `true`, the framework tells each of these to stop passing the user's data to advertising partners:
 
-- **Firebase** - `ad_storage`, `ad_user_data` and `ad_personalization` are `denied`; `analytics_storage` stays `granted`. Otherwise all four are `granted`.
+- **Firebase** - `ad_storage`, `ad_user_data` and `ad_personalization` are `denied`; `analytics_storage` stays `granted`. Otherwise all four are `granted`, except what the user refused on the consent screen (see "Ad Consent (GDPR)").
 - **AppsFlyer** - the SDK shares the data with no partner (`setSharingFilterForPartners(["all"])`).
-- **Attribution server** - the install request carries `"consent": {"doNotSellOrShare": true}`. Once the install is registered, changes go to the server one request at a time: changes made while a request is out wait for it, then only the latest value goes, and only if it differs from the one just sent. The server uses the field to stop its own sharing with ad partners.
+- **Attribution server** - the `consent` field of the install request has `"doNotSellOrShare": true`, next to the GDPR answers if there are any. Once the install is registered, changes go to the server one request at a time: changes made while a request is out wait for it, then only the latest value goes, and only if it differs from the one just sent. The server uses the field to stop its own sharing with ad partners.
 
 `ccpaConsent` defaults to `doNotSellOrShare: false`. A change passed to `setCCPAConsent(_:)` applies until the app is terminated; the next launch starts with what `ccpaConsent` returns. Once the install is registered, changing the launch configuration alone does not update the attribution server, so pass every change of the user's choice to `setCCPAConsent(_:)`.
 
@@ -285,6 +286,64 @@ Call `setCCPAConsent(_:)` only after `startAppServices` has returned: the `AppDe
 A call with the `doNotSellOrShare` the framework already has (the launch value or the last change) sends nothing to the attribution server. A change the server has not confirmed yet stays on the device, and the framework sends it again later: in the same launch or in a following one.
 
 `CCPAConsent.limitSensitiveInfo` is for a "Limit the Use of My Sensitive Personal Information" switch; pass `nil` when the app has none. The framework accepts it and passes it to no service.
+
+### Ad Consent (GDPR)
+
+In the EEA, the United Kingdom and Switzerland the app asks the user for consent to advertising on a screen of its own. The user gives 2 answers:
+
+- `isAdUserDataGranted` - whether the user's data may be sent to ad services (Google's `ad_user_data`);
+- `isAdPersonalizationGranted` - whether the user may be shown personalized ads (Google's `ad_personalization`).
+
+The app saves the answers itself and gives them to AppServices the same way as the CCPA choice: the launch value through `gdprConsent` of the configuration, at every launch, and a change while the app runs through `setGDPRConsent(_:)`.
+
+```swift
+// PrivacySettings is the enum from the CCPA section
+extension PrivacySettings {
+    // nil until the user has answered
+    static var gdprConsent: GDPRConsent? {
+        guard let adUserData = UserDefaults.standard.object(forKey: "adUserData") as? Bool,
+              let adPersonalization = UserDefaults.standard.object(forKey: "adPersonalization") as? Bool else { return nil }
+        return GDPRConsent(isAdUserDataGranted: adUserData, isAdPersonalizationGranted: adPersonalization)
+    }
+}
+
+// The user answered on the consent screen: save the answers, then pass them
+func consentAnswered(adUserData: Bool, adPersonalization: Bool) async {
+    UserDefaults.standard.set(adUserData, forKey: "adUserData")
+    UserDefaults.standard.set(adPersonalization, forKey: "adPersonalization")
+    await AppService.shared.setGDPRConsent(GDPRConsent(isAdUserDataGranted: adUserData, isAdPersonalizationGranted: adPersonalization))
+}
+```
+
+`gdprConsent` defaults to `nil`: GDPR does not apply to the user, or there is no answer yet. Any value, 2 refusals included, marks the user as subject to GDPR, so for everyone else return `nil` and do not call `setGDPRConsent(_:)`. To decide whom to show the screen, use `await AppEnvironment.isEU`: it is `true` when the App Store storefront is in the EEA, the United Kingdom or Switzerland, and `false` when there is no storefront.
+
+With an answer:
+
+- **Firebase** - `ad_user_data` and `ad_personalization` follow the answers, but both stay `denied` while `doNotSellOrShare` is `true`. Without an answer both count as granted. `ad_storage` depends on `doNotSellOrShare` alone.
+- **AppsFlyer** - the SDK gets the answers through `setConsentData`, with `isUserSubjectToGDPR: true`. Without an answer it gets nothing.
+- **Attribution server** - the `consent` field of the install request has `gdprApplies: true`, `adUserData` and `adPersonalization`. Once the install is registered, a call of `setGDPRConsent(_:)` sends the answers even if they have not changed. Requests go one at a time, with the same queue and retry as Do Not Sell changes: while a request is out, only the latest value waits, and it goes only if it differs from the one just sent.
+
+A change passed to `setGDPRConsent(_:)` applies until the app is terminated; the next launch starts with what `gdprConsent` returns. Once the install is registered, changing the launch configuration alone does not update the attribution server.
+
+Call `setGDPRConsent(_:)` only after `startAppServices` has returned. An earlier call is ignored, and in a Debug build it stops the app. In UI tests launched with `xctest_skip_config` every call is ignored, without the stop.
+
+**First launch.** For the install request and the first start of AppsFlyer to carry the answer, show the consent screen before the ATT window. Set `useDefaultATTRequest` to `false` and keep this order:
+
+```swift
+// newConsentAnswer: what the consent screen returned, nil when it was not shown
+if let answer = newConsentAnswer {
+    // Await it before the ATT request: calls from separate tasks can reach AppServices in another order
+    await consentAnswered(adUserData: answer.isAdUserDataGranted, adPersonalization: answer.isAdPersonalizationGranted)
+}
+let status = await ATTrackingManager.requestTrackingAuthorization()
+await AppService.shared.handleATTPermission(status)   // at every launch
+```
+
+With `useDefaultATTRequest = false` the app requests ATT itself and calls `handleATTPermission(_:)` at every launch, also for users who see no consent screen. AppsFlyer, the install request and, on the first launch, `.finished` wait for that call.
+
+Firebase starts without waiting for the consent screen or ATT, and without an answer both permissions are granted. To keep them denied until the user answers, return a `GDPRConsent` with 2 refusals for users in the EEA, the United Kingdom and Switzerland.
+
+Do not wait for `.finished` to show the consent screen: on the first launch `.finished` itself waits for the ATT answer. With `useDefaultATTRequest = true` the install request usually leaves before the user answers on the consent screen: the server then gets the answers in a separate request, and AppsFlyer gets them after its first start.
 
 ### Service Status Monitoring
 
@@ -360,7 +419,7 @@ The framework integrates the following external dependencies:
 
 - **Firebase iOS SDK** (10.0.0+) - Remote configuration and analytics
 - **Facebook iOS SDK** (17.0.0+) - Social features and attribution
-- **AppsFlyer Framework** (6.0.0+) - Marketing attribution
+- **AppsFlyer Framework** (6.18.1+) - Marketing attribution
 - **Amplitude Swift** (1.14.0+) - Analytics and experimentation
 - **Amplitude Experiment** (1.13.5+) - A/B testing
 - **Sentry Cocoa** (8.35.0+) - Error tracking and performance monitoring
@@ -435,7 +494,7 @@ class PaywallData: AppPaywallDataProtocol {
 - **ATT Compliance** - Built-in App Tracking Transparency support
 - **App Attestation** - iOS App Attest integration for security
 - **Data Protection** - Secure handling of user data and attribution information
-- **GDPR Ready** - Configurable data collection based on user consent
+- **Ad Consent (GDPR)** - Passes the user's advertising consent to Firebase, AppsFlyer and the attribution server
 
 ## 🐛 Debugging
 

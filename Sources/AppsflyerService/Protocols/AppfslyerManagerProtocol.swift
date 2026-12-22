@@ -19,6 +19,7 @@ public protocol AppfslyerManagerProtocol {
     
     func startAppsflyer() async throws
     func setDoNotSellOrShare(_ isOn: Bool) async
+    func setAdConsent(isAdUserDataGranted: Bool, isAdPersonalizationGranted: Bool) async
     func logTrialPurchase() async
     
     func getDeepLinkInfo(timeout: Double) async throws -> AppfslyerConversionInfo
