@@ -45,7 +45,7 @@ Alternatively, add it to your `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/gitframework31/AppServices.git", from: "0.9.0")
+    .package(url: "https://github.com/gitframework31/AppServices.git", from: "2.0.0")
 ]
 ```
 
@@ -67,6 +67,47 @@ import SentryService
 import SubscriptionService
 import AttestService
 ```
+
+## ⬆️ Migrating from 1.x to 2.0.0
+
+Version 2.0.0 changes what the launch waits for and when `.finished` and `.updated` come. Raise the package requirement to `from: "2.0.0"`, then check your code against the points below. A launch here is a cold start of the app's process: a return from background is not a new launch.
+
+A reference to `AppfslyerManager.init(config:)` as a function becomes `{ AppfslyerManager(config: $0) }`; direct calls of the initializer do not change.
+
+### `handleATTPermission(_:)` with `useDefaultATTRequest = false`
+
+- Call `handleATTPermission(_:)` at every launch. It is not a notification about a change of the ATT permission: it passes the ATT answer, and the launch waits for it with no time limit. Without the call `.finished` never comes on the first launch; on later launches `.finished` comes, but AppsFlyer does not start and the install request is not sent.
+- If the app does not show the ATT window at this launch, pass `ATTrackingManager.trackingAuthorizationStatus`: the user's earlier answer or, if there was none, `.notDetermined`, with which the launch goes on without an answer.
+- Do not wait for `.finished` to show the ATT window: on the first launch `.finished` itself waits for the answer. The order is the consent screen, the ATT window, then `handleATTPermission(_:)`; the code is in [Ad Consent (GDPR)](#ad-consent-gdpr).
+- Only the first ATT answer of a launch counts: a second call in the same launch is ignored.
+
+### `useDefaultATTRequest = true`
+
+The framework shows the ATT window and gives the user 5 seconds; if the system already has the status, there is no window and the answer is taken at once. On the first launch `.finished` comes after the answer, or after these 5 seconds without one, at the latest about 5 seconds plus `configurationTimeout` after the window appears. On a first launch in China the framework also waits for the network for up to 6 seconds after the answer, and only then counts `configurationTimeout`.
+
+### Launch timing
+
+- `configurationTimeout` now takes effect and counts from the ATT answer; on a first launch in China, from the end of the wait for the network. The install request and the AppsFlyer start now wait for the ATT answer.
+- On the first launch `.finished` can come later than in 1.x. Outside China 1.x sent it no later than 6 seconds after `startAppServices`, whatever `configurationTimeout` said; now the limit is `configurationTimeout` after the ATT answer (in China, after the wait for the network).
+- On later launches `.finished` waits for this launch's Remote Config load to succeed or fail, not for the ATT answer. After a successful load, config values read on `.finished` are from this launch, except those set with `updateValue(_:)` or marked `stickyBucketed`. The ATT answer starts `configurationTimeout`, which can end the wait earlier; without an ATT answer there is no such limit.
+
+### Attribution
+
+- On `.finished` the attribution from the data the framework already has is written, also when `.finished` comes because `configurationTimeout` ran out: read it with `getUserInfo()` on this signal. The exception is a `.finished` that follows `.noInternet`.
+- `.updated` can come more than once per launch, and each one carries the whole attribution dictionary.
+
+### IPAT
+
+`UserNetworkSource.ipat` is gone. IPAT is now a flag beside the source: `UserInfo.isIPAT` and `UserInfo.confidentIPAT`. `isIPAT` is `nil` until a read of attribution has taken the attribution server's answer, which can be later than `.finished`.
+
+- Replace `userInfo.userSource == .ipat` with one of 2 checks. `userInfo.confidentIPAT` is `true` also while the server has not answered. `userInfo.isIPAT == true` needs the server's confirmation: use it if the app saves the result or changes settings by it. An organic user gets no `.updated` when the flag comes later, so read the flag from `getUserInfo()` when you need it, for example before a paywall, rather than only keeping the value from `.finished`.
+- Both checks ignore the AppsFlyer network, which took precedence over IPAT in 1.x. To keep that, add `&& (userInfo.userSource == .organic || userInfo.userSource == .asa)` to `userInfo.isIPAT == true`. One difference remains: the result is also `true` when AppsFlyer itself names `Apple Search Ads`.
+- Remote Config no longer gets `network` = `ipat`; once the server has answered, it gets the user property `ipat` (`"true"` or `"false"`). Move segments with `network` = `ipat` to `ipat` = `true`; such a segment also takes users with an AppsFlyer network, whom 1.x counted under their network.
+- Amplitude gets the same change: the user property `network` and the `network` parameter of `framework_attribution` are no longer `ipat`; use `ipat` instead.
+
+### Firebase consent
+
+At every launch Firebase now gets `granted` for `ad_storage`, `ad_user_data` and `ad_personalization` unless the app passes otherwise, also for users in the EEA, the United Kingdom and Switzerland; 1.x made no such call. To deny `ad_user_data` and `ad_personalization`, return refusals in `gdprConsent`; to deny all 3, return `doNotSellOrShare: true` in `ccpaConsent`: see [Ad Consent (GDPR)](#ad-consent-gdpr) and [Do Not Sell or Share My Personal Information (CCPA)](#do-not-sell-or-share-my-personal-information-ccpa).
 
 ## 🛠 Configuration
 
@@ -130,7 +171,14 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
             let stream = await AppService.shared.startAppServices(application, launchOptions, AppCoreConfiguration())
             for await status in stream {
                 print("StreamListener: \(status)")
-                await AppCoreManager.shared.finished(result: status)
+                switch status {
+                case .finished:
+                    await AppCoreManager.shared.finished(result: status)
+                case .updated:
+                    await AppCoreManager.shared.updated(newResult: status)
+                case .noInternet, .fcmToken:
+                    break
+                }
             }
         }
         
@@ -191,7 +239,7 @@ func application(_ application: UIApplication,
         }
 }
 
-// Handle ATT permission changes
+// Pass the ATT answer. With useDefaultATTRequest = false, call it at every launch: the launch waits for it
 func handleATTPermission(_ status: ATTrackingManager.AuthorizationStatus) {
     Task {
         await AppService.shared.handleATTPermission(status)
@@ -417,12 +465,12 @@ The framework is built with Swift's modern concurrency features:
 
 The framework integrates the following external dependencies:
 
-- **Firebase iOS SDK** (10.0.0+) - Remote configuration and analytics
-- **Facebook iOS SDK** (17.0.0+) - Social features and attribution
+- **Firebase iOS SDK** (12.0.0+) - Analytics and messaging
+- **Facebook iOS SDK** (18.0.0+) - Social features and attribution
 - **AppsFlyer Framework** (6.18.1+) - Marketing attribution
 - **Amplitude Swift** (1.14.0+) - Analytics and experimentation
 - **Amplitude Experiment** (1.13.5+) - A/B testing
-- **Sentry Cocoa** (8.35.0+) - Error tracking and performance monitoring
+- **Sentry Cocoa** (9.0.0+) - Error tracking and performance monitoring
 
 ## 🔧 Advanced Configuration
 
