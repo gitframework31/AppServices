@@ -175,8 +175,9 @@ extension AttributionServerProcessor: AttributionServerProcessorProtocol {
         let request = createRequest(url: url, body: jsonData, authToken: authToken)
         
         do {
-            _ = try await session.data(for: request)
-            return true
+            let (_, response) = try await session.data(for: request)
+            // `true` stores the flag that stops every later request, so a response without 2xx must give `false`.
+            return (response as? HTTPURLResponse).map { (200..<300).contains($0.statusCode) } ?? false
         } catch {
             handleServerError()
             return false
@@ -194,7 +195,7 @@ extension AttributionServerProcessor: AttributionServerProcessorProtocol {
         
         do {
             let (_, response) = try await waitingSession.data(for: request)
-            // The status is read, unlike in the other requests here: `true` deletes the saved value, so a response without 2xx must keep it.
+            // `true` lets the saved value be deleted, so a response without 2xx must keep it.
             return (response as? HTTPURLResponse).map { (200..<300).contains($0.statusCode) } ?? false
         } catch {
             handleServerError()
