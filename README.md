@@ -102,7 +102,7 @@ The framework shows the ATT window and gives the user 5 seconds; if the system a
 
 - Replace `userInfo.userSource == .ipat` with one of 2 checks. `userInfo.confidentIPAT` is `true` also while the server has not answered. `userInfo.isIPAT == true` needs the server's confirmation: use it if the app saves the result or changes settings by it. An organic user gets no `.updated` when the flag comes later, so read the flag from `getUserInfo()` when you need it, for example before a paywall, rather than only keeping the value from `.finished`.
 - Both checks ignore the AppsFlyer network, which took precedence over IPAT in 1.x. To keep that, add `&& (userInfo.userSource == .organic || userInfo.userSource == .asa)` to `userInfo.isIPAT == true`. One difference remains: the result is also `true` when AppsFlyer itself names `Apple Search Ads`.
-- Remote Config no longer gets `network` = `ipat`; once the server has answered, it gets the user property `ipat` (`"true"` or `"false"`). Move segments with `network` = `ipat` to `ipat` = `true`; such a segment also takes users with an AppsFlyer network, whom 1.x counted under their network.
+- Remote Config no longer gets `network` = `ipat`; once the server has answered, it gets the user property `ipat` (`"true"` or `"false"`). Add `ipat` = `true` to segments with `network` = `ipat` as an alternative (OR) condition, and keep the old one while older app versions are in use: their users still have `network` = `ipat` and no `ipat` property. The new condition also takes users with an AppsFlyer network, whom 1.x counted under their network.
 - Amplitude gets the same change: the user property `network` and the `network` parameter of `framework_attribution` are no longer `ipat`; use `ipat` instead.
 
 ### Firebase consent
