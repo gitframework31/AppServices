@@ -3,15 +3,15 @@ import Foundation
 
 internal struct AttributionInstallRequestModel: Codable {
     let userId: String
-    let idfa: String?
+    var idfa: String?
     let idfv: String?
     let sdkVersion: String
     let osVersion: String
     let appVersion: String
-    let limitAdTracking: Bool
+    var limitAdTracking: Bool
     let storeCountry: String?
     let appsflyerId: String?
-    let iosATT: UInt?
+    var iosATT: UInt?
     /// Optional: a request saved on the device before this field existed decodes without it.
     let environment: String?
     let fb: FBFields?

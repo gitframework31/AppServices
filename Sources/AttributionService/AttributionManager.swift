@@ -58,9 +58,8 @@ public actor AttributionManager {
         let sdkVersion = dataProcessor.sdkVersion
         let osVersion = dataProcessor.osVersion
         let appVersion = dataProcessor.appVersion
-        let isTrackingEnabled = dataProcessor.isAdTrackingEnabled
         let uuid = uniqueID
-        let idfa = dataProcessor.idfa
+        let tracking = currentTracking
         let idfv = dataProcessor.idfv
         let storeCountry = dataProcessor.storeCountry
         
@@ -78,25 +77,24 @@ public actor AttributionManager {
             fbFields = AttributionInstallRequestModel.FBFields(userId: data.fbUserId, userData: data.fbUserData, anonymousId: data.fbAnonId)
         }
         
-        var status: UInt? = nil
-        if #available(iOS 14.3, *) {
-            status = ATTrackingManager.trackingAuthorizationStatus.rawValue
-        }
-        
         let parameters = AttributionInstallRequestModel(userId: uuid,
-                                                        idfa: idfa,
+                                                        idfa: tracking.idfa,
                                                         idfv: idfv,
                                                         sdkVersion: sdkVersion,
                                                         osVersion: osVersion,
                                                         appVersion: appVersion,
-                                                        limitAdTracking: !isTrackingEnabled,
+                                                        limitAdTracking: tracking.limitAdTracking,
                                                         storeCountry: storeCountry,
                                                         appsflyerId: appsflyerID,
-                                                        iosATT: status,
+                                                        iosATT: tracking.iosATT,
                                                         environment: appEnvironment,
                                                         fb: fbFields, sa: saFields,
                                                         consent: currentConsent)
         return parameters
+    }
+    
+    private var currentTracking: (idfa: String?, limitAdTracking: Bool, iosATT: UInt) {
+        return (dataProcessor.idfa, !dataProcessor.isAdTrackingEnabled, ATTrackingManager.trackingAuthorizationStatus.rawValue)
     }
     
     private var currentConsent: AttributionConsentFields? {
@@ -368,6 +366,11 @@ extension AttributionManager: AttributionManagerProtocol {
                 installData = savedInstallData
                 // Without it the server would get the consent of the launch that saved the request.
                 installData.consent = currentConsent
+                // Without them the server would get the IDFA after the person withdrew tracking permission, or no IDFA after a late "Allow".
+                let tracking = currentTracking
+                installData.idfa = tracking.idfa
+                installData.limitAdTracking = tracking.limitAdTracking
+                installData.iosATT = tracking.iosATT
             } else {
                 installData = await collectInstallData()
             }
