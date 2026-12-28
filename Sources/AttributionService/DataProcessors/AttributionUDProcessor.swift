@@ -34,7 +34,10 @@ class AttributionUDProcessor: AttributionUDProcessorProtocol {
     }
     
     func saveInstallData(_ data: AttributionInstallRequestModel) {
-        let jsonDataOrNil = try? JSONEncoder().encode(data)
+        // A retry reads the IDFA again, and Apple advises against storing it.
+        var savedData = data
+        savedData.idfa = nil
+        let jsonDataOrNil = try? JSONEncoder().encode(savedData)
         
         guard let jsonData = jsonDataOrNil else {
             print("[AppServices] \n\n\nATTRIBUTION IS NOT SAVED\n\n\n")

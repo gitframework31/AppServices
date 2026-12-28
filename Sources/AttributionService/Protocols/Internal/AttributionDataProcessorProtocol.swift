@@ -20,5 +20,4 @@ internal protocol AttributionDataProcessorProtocol {
 
 struct AttributionDetails {
     var details:[String: Any]?
-    var attributionToken: String
 }

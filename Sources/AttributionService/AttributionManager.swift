@@ -52,8 +52,15 @@ public actor AttributionManager {
         return savedUserIDOrNil
     }
     
+    private func searchAdsFields() async -> AttributionInstallRequestModel.SAFields? {
+        guard let details = await dataProcessor.attributionDetails()?.details else {
+            return nil
+        }
+        return .init(data: details)
+    }
+    
     fileprivate func collectInstallData() async -> AttributionInstallRequestModel {
-        let attributionDetails:AttributionDetails? = await dataProcessor.attributionDetails()
+        let saFields = await searchAdsFields()
         
         let sdkVersion = dataProcessor.sdkVersion
         let osVersion = dataProcessor.osVersion
@@ -62,15 +69,6 @@ public actor AttributionManager {
         let tracking = currentTracking
         let idfv = dataProcessor.idfv
         let storeCountry = dataProcessor.storeCountry
-        
-        var saFields: AttributionInstallRequestModel.SAFields?
-        if let attributionDetails = attributionDetails {
-            if let details = attributionDetails.details {
-                saFields = AttributionInstallRequestModel.SAFields(data: details)
-            }else{
-                saFields = AttributionInstallRequestModel.SAFields(token: attributionDetails.attributionToken )
-            }
-        }
         
         var fbFields: AttributionInstallRequestModel.FBFields? = nil
         if let data = facebookData {
@@ -364,9 +362,12 @@ extension AttributionManager: AttributionManagerProtocol {
             var installData: AttributionInstallRequestModel
             if let savedInstallData = udProcessor.getInstallData() {
                 installData = savedInstallData
-                // Without it the server would get the consent of the launch that saved the request.
+                // A missing token prevents registration; an expired one loses ASA attribution.
+                if let saFields = await searchAdsFields() {
+                    installData.sa = saFields
+                }
+                // Read consent and ATT just before sending. Both can change while waiting for the token.
                 installData.consent = currentConsent
-                // Without them the server would get the IDFA after the person withdrew tracking permission, or no IDFA after a late "Allow".
                 let tracking = currentTracking
                 installData.idfa = tracking.idfa
                 installData.limitAdTracking = tracking.limitAdTracking

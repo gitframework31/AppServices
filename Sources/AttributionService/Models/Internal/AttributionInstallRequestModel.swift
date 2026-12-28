@@ -15,7 +15,7 @@ internal struct AttributionInstallRequestModel: Codable {
     /// Optional: a request saved on the device before this field existed decodes without it.
     let environment: String?
     let fb: FBFields?
-    let sa: SAFields?
+    var sa: SAFields?
     var consent: AttributionConsentFields?
     
     internal struct FBFields: Codable {
@@ -79,27 +79,5 @@ internal struct AttributionInstallRequestModel: Codable {
                }
            }
        }
-        
-        init(token: String) {
-            attribution = false
-            orgName = ""
-            orgId = ""
-            campaignName = ""
-            campaignId = ""
-            purchaseDate = ""
-            conversionDate = ""
-            conversionType = ""
-            clickDate = ""
-            adGroupId = ""
-            adGroupName = ""
-            region = ""
-            keyword = ""
-            keywordId = ""
-            keywordMatchType = ""
-            creativeSetId = ""
-            creativeSetName = ""
-            adId = ""
-            self.token = token
-        }
     }
 }

@@ -57,14 +57,14 @@ class AttributionDataProcessor: AttributionDataProcessorProtocol {
             print("[AppServices] Failed to retrieve AAAttribution.attributionToken()")
             
 #if targetEnvironment(simulator)
-            return AttributionDetails(details: ["token": "eyJ2IjoiMS4wIiwiaXAiOiIxOTIuMC4yLjEiLCJkIjoidXNlciIsInRzIjoxNjk1Njg3NjAwfQ=="], attributionToken: "eyJ2IjoiMS4wIiwiaXAiOiIxOTIuMC4yLjEiLCJkIjoidXNlciIsInRzIjoxNjk1Njg3NjAwfQ==")
+            return AttributionDetails(details: ["token": "eyJ2IjoiMS4wIiwiaXAiOiIxOTIuMC4yLjEiLCJkIjoidXNlciIsInRzIjoxNjk1Njg3NjAwfQ=="])
 #else
             return nil
 #endif
             
         }
         
-        return AttributionDetails(details: ["token": attToken], attributionToken: attToken)
+        return AttributionDetails(details: ["token": attToken])
     }
     
     func appTransactionID() async -> String? {
