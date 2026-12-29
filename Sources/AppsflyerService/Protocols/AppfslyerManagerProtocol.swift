@@ -18,6 +18,8 @@ public protocol AppfslyerManagerProtocol {
     func application(_ application: UIApplication, didReceiveRemoteNotification userInfo: [AnyHashable : Any], fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void)
     
     func startAppsflyer() async throws
+    func setDoNotSellOrShare(_ isOn: Bool) async
+    func setAdConsent(isAdUserDataGranted: Bool, isAdPersonalizationGranted: Bool) async
     func logTrialPurchase() async
     
     func getDeepLinkInfo(timeout: Double) async throws -> AppfslyerConversionInfo

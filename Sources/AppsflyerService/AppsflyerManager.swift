@@ -72,6 +72,10 @@ public actor AppfslyerManager: NSObject {
     private var isCollbackReceived = false
     public var deeplinkError: Error? = nil
     private var storedConversionInfo: AppfslyerConversionInfo?
+    private var doNotSellOrShare: Bool
+    private var adConsent: (isAdUserDataGranted: Bool, isAdPersonalizationGranted: Bool)?
+    private let onConversionDataReceived: @Sendable () async -> Void
+    private let onConversionDataFailed: @Sendable (Error) async -> Void
     
     private func setContinuation(_ continuation: ConversionDataContinuation) {
         self.conversionDataContinuation = continuation
@@ -95,12 +99,27 @@ public actor AppfslyerManager: NSObject {
         conversionDataContinuation = nil
     }
     
-    public init(config: AppsflyerConfigurationData) {
+    /// `onConversionDataReceived` runs at the end of every successful conversion data callback.
+    public init(config: AppsflyerConfigurationData, onConversionDataReceived: @escaping @Sendable () async -> Void = {}) {
+        self.init(config: config, doNotSellOrShare: false, adConsent: nil, onConversionDataReceived: onConversionDataReceived, onConversionDataFailed: { _ in })
+    }
+    
+    /// `onConversionDataFailed` runs at the end of every failed conversion data callback.
+    package init(config: AppsflyerConfigurationData,
+                 doNotSellOrShare: Bool,
+                 adConsent: (isAdUserDataGranted: Bool, isAdPersonalizationGranted: Bool)?,
+                 onConversionDataReceived: @escaping @Sendable () async -> Void,
+                 onConversionDataFailed: @escaping @Sendable (Error) async -> Void) {
+        self.doNotSellOrShare = doNotSellOrShare
+        self.adConsent = adConsent
+        self.onConversionDataReceived = onConversionDataReceived
+        self.onConversionDataFailed = onConversionDataFailed
         super.init()
         AppsFlyerLib.shared().appsFlyerDevKey = config.appsFlyerDevKey
         AppsFlyerLib.shared().appleAppID = config.appleAppID
         AppsFlyerLib.shared().delegate = self
-        AppsFlyerLib.shared().waitForATTUserAuthorization(timeoutInterval: 30)
+        AppsFlyerLib.shared().setSharingFilterForPartners(Self.sharingFilter(doNotSellOrShare))
+        Self.setConsentData(adConsent)
 #if DEBUG
         AppsFlyerLib.shared().isDebug = true
 #else
@@ -136,6 +155,23 @@ public actor AppfslyerManager: NSObject {
         }
         return appsFlyerProperties
     }
+    
+    /// `nil` clears the filter, `["all"]` covers every current and future partner.
+    private static func sharingFilter(_ doNotSellOrShare: Bool) -> [String]? {
+        return doNotSellOrShare ? ["all"] : nil
+    }
+    
+    private func applySharingFilter() {
+        AppsFlyerLib.shared().setSharingFilterForPartners(Self.sharingFilter(doNotSellOrShare))
+    }
+
+    /// `nil` sends nothing: `isUserSubjectToGDPR: false` would also mark a user in the EEA who has not answered yet.
+    private static func setConsentData(_ consent: (isAdUserDataGranted: Bool, isAdPersonalizationGranted: Bool)?) {
+        guard let consent else { return }
+        AppsFlyerLib.shared().setConsentData(AppsFlyerConsent(isUserSubjectToGDPR: true,
+                                                              hasConsentForDataUsage: NSNumber(value: consent.isAdUserDataGranted),
+                                                              hasConsentForAdsPersonalization: NSNumber(value: consent.isAdPersonalizationGranted)))
+    }
 }
 
 extension AppfslyerManager: AppfslyerManagerProtocol {
@@ -169,7 +205,19 @@ extension AppfslyerManager: AppfslyerManagerProtocol {
     }
     
     public func startAppsflyer() async throws {
+        applySharingFilter()
+        Self.setConsentData(adConsent)
         try await AppsFlyerLib.shared().start()
+    }
+    
+    public func setDoNotSellOrShare(_ isOn: Bool) {
+        doNotSellOrShare = isOn
+        applySharingFilter()
+    }
+    
+    public func setAdConsent(isAdUserDataGranted: Bool, isAdPersonalizationGranted: Bool) {
+        adConsent = (isAdUserDataGranted, isAdPersonalizationGranted)
+        Self.setConsentData(adConsent)
     }
     
     public func logTrialPurchase() {
@@ -224,6 +272,7 @@ extension AppfslyerManager: AppsFlyerLibDelegate {
             await self.setDeeplinkResult(deepLinkInfo)
             await self.markConversionDataReceived()
             await updateContinuation(appsflyerConversionInfo)
+            await onConversionDataReceived()
         }
     }
     
@@ -232,6 +281,7 @@ extension AppfslyerManager: AppsFlyerLibDelegate {
             await setConversionError(error)
             await self.markConversionDataReceived() // Mark as received even on failure
             await updateContinuation(error)
+            await onConversionDataFailed(error)
         }
     }
     

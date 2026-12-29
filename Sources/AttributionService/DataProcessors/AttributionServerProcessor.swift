@@ -36,6 +36,18 @@ public class AttributionServerProcessor {
         return urlOrNil
     }
     
+    fileprivate var appTransactionURL: URL? {
+        let urlPath = "\(installServerURLPath)/app-transaction"
+        let urlOrNil = URL(string: urlPath)
+        return urlOrNil
+    }
+    
+    fileprivate var consentURL: URL? {
+        let urlPath = "\(installServerURLPath)/consent"
+        let urlOrNil = URL(string: urlPath)
+        return urlOrNil
+    }
+    
     fileprivate var session: URLSession {
         let config = URLSessionConfiguration.default
         config.waitsForConnectivity = true
@@ -151,6 +163,44 @@ extension AttributionServerProcessor: AttributionServerProcessorProtocol {
 
              return false
          }
+    }
+    
+    func sendAppTransaction(parameters: AttributionAppTransactionRequestModel, authToken: String) async -> Bool {
+        guard let url = appTransactionURL,
+              let jsonData = try? JSONEncoder().encode(parameters) else {
+            print("[AppServices] \n\n\nANALYTICS SEND ERROR\n\n\n")
+            return false
+        }
+        
+        let request = createRequest(url: url, body: jsonData, authToken: authToken)
+        
+        do {
+            let (_, response) = try await session.data(for: request)
+            // `true` stores the flag that stops every later request, so a response without 2xx must give `false`.
+            return (response as? HTTPURLResponse).map { (200..<300).contains($0.statusCode) } ?? false
+        } catch {
+            handleServerError()
+            return false
+        }
+    }
+    
+    func sendConsent(parameters: AttributionConsentRequestModel, authToken: String) async -> Bool {
+        guard let url = consentURL,
+              let jsonData = try? JSONEncoder().encode(parameters) else {
+            print("[AppServices] \n\n\nCONSENT SEND ERROR\n\n\n")
+            return false
+        }
+        
+        let request = createRequest(url: url, body: jsonData, authToken: authToken)
+        
+        do {
+            let (_, response) = try await waitingSession.data(for: request)
+            // `true` lets the saved value be deleted, so a response without 2xx must keep it.
+            return (response as? HTTPURLResponse).map { (200..<300).contains($0.statusCode) } ?? false
+        } catch {
+            handleServerError()
+            return false
+        }
     }
     
     func sendFCMToken(parameters: FCMTokenRequestModel, authToken: String,

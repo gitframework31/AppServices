@@ -23,14 +23,18 @@ class AttributionDataProcessor: AttributionDataProcessorProtocol {
         return uuid
     }
     
-    var uuid: String {
-        let idfv = UIDevice.current.identifierForVendor?.uuidString ?? ""
+    /// `nil` while the system has no IDFV, for example after a restart of the device until its first unlock.
+    var uuid: String? {
+        guard let idfv = UIDevice.current.identifierForVendor?.uuidString else {
+            return nil
+        }
         let range = idfv.index(idfv.startIndex, offsetBy: 14)
         return idfv.replacingCharacters(in: range...range, with: "F")
     }
     
+    /// The attribution server tells this package apart by the `appservices-` prefix.
     var sdkVersion: String {
-        return "2.3.3"
+        return "appservices-2.0.0"
     }
     
     var osVersion: String {
@@ -53,14 +57,25 @@ class AttributionDataProcessor: AttributionDataProcessorProtocol {
             print("[AppServices] Failed to retrieve AAAttribution.attributionToken()")
             
 #if targetEnvironment(simulator)
-            return AttributionDetails(details: ["token": "eyJ2IjoiMS4wIiwiaXAiOiIxOTIuMC4yLjEiLCJkIjoidXNlciIsInRzIjoxNjk1Njg3NjAwfQ=="], attributionToken: "eyJ2IjoiMS4wIiwiaXAiOiIxOTIuMC4yLjEiLCJkIjoidXNlciIsInRzIjoxNjk1Njg3NjAwfQ==")
+            return AttributionDetails(details: ["token": "eyJ2IjoiMS4wIiwiaXAiOiIxOTIuMC4yLjEiLCJkIjoidXNlciIsInRzIjoxNjk1Njg3NjAwfQ=="])
 #else
             return nil
 #endif
             
         }
         
-        return AttributionDetails(details: ["token": attToken], attributionToken: attToken)
+        return AttributionDetails(details: ["token": attToken])
+    }
+    
+    func appTransactionID() async -> String? {
+        guard #available(iOS 16.0, *) else {
+            return nil
+        }
+        guard case .verified(let appTransaction) = try? await AppTransaction.shared,
+              appTransaction.appTransactionID.isEmpty == false else {
+            return nil
+        }
+        return appTransaction.appTransactionID
     }
     
     var storeCountry: String {

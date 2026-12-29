@@ -16,6 +16,9 @@ public final class FirebaseService {
     private var internal_fcmToken: String?
     private var userId: String = ""
     private var messagingDelegate: FirebaseMessagingDelegate!
+    // On the main actor, where the Firebase calls run: `configure(id:)` cannot apply an older value after a change.
+    @MainActor private var doNotSellOrShare = false
+    @MainActor private var adConsent: (isAdUserDataGranted: Bool, isAdPersonalizationGranted: Bool)?
     
     public var fcmToken: String? {
         internal_fcmToken
@@ -32,10 +35,37 @@ public final class FirebaseService {
         
         await MainActor.run {
             FirebaseApp.configure()
+            // Before `Firebase Init`, so the event goes with this consent.
+            applyConsent()
             Analytics.logEvent("Firebase Init", parameters: nil)
             Analytics.setUserID(id)
             Messaging.messaging().delegate = delegate
         }
+    }
+    
+    @MainActor package func setDoNotSellOrShare(_ isOn: Bool) {
+        doNotSellOrShare = isOn
+        if FirebaseApp.app() != nil {
+            applyConsent()
+        }
+    }
+    
+    @MainActor package func setAdConsent(isAdUserDataGranted: Bool, isAdPersonalizationGranted: Bool) {
+        adConsent = (isAdUserDataGranted, isAdPersonalizationGranted)
+        if FirebaseApp.app() != nil {
+            applyConsent()
+        }
+    }
+    
+    @MainActor private func applyConsent() {
+        func status(_ isGranted: Bool) -> ConsentStatus { isGranted ? .granted : .denied }
+        let isSharingAllowed = !doNotSellOrShare
+        Analytics.setConsent([
+            .adStorage: status(isSharingAllowed),
+            .adUserData: status(isSharingAllowed && (adConsent?.isAdUserDataGranted ?? true)),
+            .adPersonalization: status(isSharingAllowed && (adConsent?.isAdPersonalizationGranted ?? true)),
+            .analyticsStorage: .granted
+        ])
     }
     
     public func registerForRemoteNotifications(deviceToken: Data) async {

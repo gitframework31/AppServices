@@ -9,9 +9,11 @@ import AmplitudeExperiment
 public class ExperimentManager {
     let client: ExperimentClient
     
-    var fetched = false
-    var savedConfigurables: [any RemoteConfigurable]? = nil
-    var fetchCompletion: (() -> Void)? = nil
+    private var fetched = false
+    private var savedConfigurables: [any RemoteConfigurable]? = nil
+    private var fetchCompletion: (() -> Void)? = nil
+    /// `configure` and the end of a load run on different threads: `fetched`, `savedConfigurables` and `fetchCompletion` change under this lock.
+    private let loadStateLock = NSLock()
     
     public var allRemoteValues = [String: String]()
     public var remoteError: Error?
@@ -43,25 +45,22 @@ public class ExperimentManager {
         }
         
         client.fetch(user: user) { client, error in
-            defer {
-                self.fetchCompletion?()
-                self.fetchCompletion = nil
-                self.savedConfigurables = nil
-                completion?()
-            }
-            
-            self.fetched = true
-            
-            guard error == nil else {
+            // Under the lock `configure` either finds `fetched` set or stores a callback that the first load to end takes here.
+            let (savedConfigurables, fetchCompletion) = self.loadStateLock.withLock {
+                let waiting = (self.savedConfigurables, self.fetchCompletion)
                 self.remoteError = error
-                return
+                self.fetched = true
+                self.savedConfigurables = nil
+                self.fetchCompletion = nil
+                return waiting
             }
             
-            self.remoteError = nil
-            
-            if let savedConfigurables = self.savedConfigurables {
+            if error == nil, let savedConfigurables {
                 self.internalUpdateConfig(client: client, appConfigurables: savedConfigurables)
             }
+            
+            fetchCompletion?()
+            completion?()
         }
     }
     
@@ -103,12 +102,17 @@ extension ExperimentManager: RemoteConfigManager {
     }
     
     public func configure(_ appConfigurables: [any RemoteConfigurable], completion: @escaping () -> Void) {
-        if fetched {
+        let isLoaded = loadStateLock.withLock {
+            if fetched == false {
+                savedConfigurables = appConfigurables
+                fetchCompletion = completion
+            }
+            return fetched
+        }
+        
+        if isLoaded {
             self.internalUpdateConfig(client: client, appConfigurables: appConfigurables)
             completion()
-        } else {
-            self.savedConfigurables = appConfigurables
-            self.fetchCompletion = completion
         }
     }
 }

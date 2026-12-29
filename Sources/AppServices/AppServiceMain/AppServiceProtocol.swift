@@ -42,6 +42,17 @@ public protocol AppServiceProtocol {
     func handleATTPermission(_ status: ATTrackingManager.AuthorizationStatus) async
     func handleNoInternetAlertWasShown() async
     
+    /// Applies a change of the user's CCPA choices made while the app is running; the launch value comes from
+    /// `AppConfigurationProtocol.ccpaConsent`. Call it only after `startAppServices` has returned: an earlier call is
+    /// ignored and stops a Debug build. With `xctest_skip_config` every call is ignored, without the stop.
+    func setCCPAConsent(_ consent: CCPAConsent) async
+    /// Applies the answers the user gives or changes on the app's ad consent screen (GDPR) while the app is running; the
+    /// launch value comes from `AppConfigurationProtocol.gdprConsent`. Any value, 2 refusals included, marks the user as
+    /// subject to GDPR: do not call it for users outside the EEA, the United Kingdom and Switzerland. Call it only after
+    /// `startAppServices` has returned: an earlier call is ignored and stops a Debug build. With `xctest_skip_config`
+    /// every call is ignored, without the stop.
+    func setGDPRConsent(_ consent: GDPRConsent) async
+    
     func getDeepLinkInfo(timeout: Double) async throws -> AppfslyerConversionInfo?
 
     func purchase(_ offering: Offering, activeController: UIViewController?) async -> PurchaseResult?

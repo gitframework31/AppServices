@@ -4,12 +4,13 @@ import Foundation
 internal protocol AttributionDataProcessorProtocol {
     var idfa: String? { get }
     var idfv: String? { get }
-    var uuid: String { get }
+    var uuid: String? { get }
     var sdkVersion: String { get }
     var osVersion: String { get }
     var appVersion: String { get }
     var isAdTrackingEnabled: Bool { get }
     func attributionDetails() async -> AttributionDetails?
+    func appTransactionID() async -> String?
     var storeCountry: String { get }
     
     var receiptToken: String { get }
@@ -19,5 +20,4 @@ internal protocol AttributionDataProcessorProtocol {
 
 struct AttributionDetails {
     var details:[String: Any]?
-    var attributionToken: String
 }

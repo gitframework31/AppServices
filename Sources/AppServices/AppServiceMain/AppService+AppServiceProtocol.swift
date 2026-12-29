@@ -34,13 +34,20 @@ extension AppService: AppServiceProtocol {
     }
     
     public func handleATTPermission(_ status: ATTrackingManager.AuthorizationStatus) async {
-        async let sendAttProperty: Void = sendAttEvent(answer: status == .authorized)
-        async let handleAtt: Void = handleATTAnswered(status)
-        _ = await (sendAttProperty, handleAtt)
+        await proposeATTAnswer(status, from: .hostApp)
+        await waitUntilATTAnswerApplied()
     }
     
     public func handleNoInternetAlertWasShown() {
         handledNoInternetAlert = true
+    }
+    
+    public func setCCPAConsent(_ consent: CCPAConsent) async {
+        await applyConsentChange(.doNotSellOrShare(consent.doNotSellOrShare))
+    }
+
+    public func setGDPRConsent(_ consent: GDPRConsent) async {
+        await applyConsentChange(.adConsent(consent))
     }
     
     public func startAmplitudeSessionReplay() async {

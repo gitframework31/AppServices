@@ -11,10 +11,13 @@ public struct AttributionConfigData {
     let appEnvironment: String?
     let facebookData: AttributionFacebookModel?
     let tokensPath: String
+    let doNotSellOrShare: Bool
+    let adConsent: (isAdUserDataGranted: Bool, isAdPersonalizationGranted: Bool)?
     
     public init(authToken: AttributionServerToken, installServerURLPath: String, purchaseServerURLPath: String, installPath: String,
                 purchasePath: String, appsflyerID: String?, appEnvironment: String?,
-                facebookData: AttributionFacebookModel?, tokensPath: String) {
+                facebookData: AttributionFacebookModel?, tokensPath: String, doNotSellOrShare: Bool = false,
+                adConsent: (isAdUserDataGranted: Bool, isAdPersonalizationGranted: Bool)? = nil) {
         self.authToken = authToken
         self.appsflyerID = appsflyerID
         self.facebookData = facebookData
@@ -24,6 +27,8 @@ public struct AttributionConfigData {
         self.purchasePath = purchasePath
         self.appEnvironment = appEnvironment
         self.tokensPath = tokensPath
+        self.doNotSellOrShare = doNotSellOrShare
+        self.adConsent = adConsent
     }
 }
 

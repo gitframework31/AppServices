@@ -10,6 +10,17 @@ class AttributionUDProcessor: AttributionUDProcessorProtocol {
     fileprivate let generatedTokenKey = "ANALYTICS_GENERATED_TOKEN"
     fileprivate let installResult = "ANALYTICS_INSTALL_RESULT"
     fileprivate let fcmTokenKey = "ANALYTICS_FCM_TOKEN"
+    fileprivate let uniqueUserIDKey = "STORED_UUID_KEY"
+    fileprivate let appTransactionSentKey = "ANALYTICS_APP_TRANSACTION_SENT"
+    fileprivate let consentDataKey = "ANALYTICS_CONSENT_DATA"
+    
+    func getUniqueUserID() -> String? {
+        return userDefaults.string(forKey: uniqueUserIDKey)
+    }
+    
+    func saveUniqueUserID(_ id: String) {
+        userDefaults.set(id, forKey: uniqueUserIDKey)
+    }
     
     func getInstallData() -> AttributionInstallRequestModel? {
         let dataOrNil = userDefaults.object(forKey: installDataKey) as? Data
@@ -23,7 +34,10 @@ class AttributionUDProcessor: AttributionUDProcessorProtocol {
     }
     
     func saveInstallData(_ data: AttributionInstallRequestModel) {
-        let jsonDataOrNil = try? JSONEncoder().encode(data)
+        // A retry reads the IDFA again, and Apple advises against storing it.
+        var savedData = data
+        savedData.idfa = nil
+        let jsonDataOrNil = try? JSONEncoder().encode(savedData)
         
         guard let jsonData = jsonDataOrNil else {
             print("[AppServices] \n\n\nATTRIBUTION IS NOT SAVED\n\n\n")
@@ -91,6 +105,29 @@ class AttributionUDProcessor: AttributionUDProcessorProtocol {
     
     func deleteSavedPurchaseData() {
         userDefaults.removeObject(forKey: purchaseDataKey)
+        userDefaults.synchronize()
+    }
+    
+    func getAppTransactionSent() -> Bool {
+        return userDefaults.bool(forKey: appTransactionSentKey)
+    }
+    
+    func saveAppTransactionSent() {
+        userDefaults.set(true, forKey: appTransactionSentKey)
+        userDefaults.synchronize()
+    }
+    
+    func getConsentData() -> AttributionConsentFields? {
+        return userDefaults.value(AttributionConsentFields.self, forKey: consentDataKey)
+    }
+    
+    func saveConsentData(_ data: AttributionConsentFields) {
+        userDefaults.set(encodable: data, forKey: consentDataKey)
+        userDefaults.synchronize()
+    }
+    
+    func deleteSavedConsentData() {
+        userDefaults.removeObject(forKey: consentDataKey)
         userDefaults.synchronize()
     }
     

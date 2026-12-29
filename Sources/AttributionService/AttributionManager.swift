@@ -8,8 +8,21 @@ public actor AttributionManager {
     public static var shared: AttributionManager = AttributionManager()
     public var uniqueUserID: String? {
         get async {
-            return dataProcessor.uuid
+            return uniqueID
         }
+    }
+    
+    /// The stored ID comes first: derived once, it stays the same when the IDFV changes later.
+    /// With nothing stored and no IDFV it is empty and not stored, so a later call that has an IDFV stores it.
+    private var uniqueID: String {
+        if let storedID = udProcessor.getUniqueUserID() {
+            return storedID
+        }
+        guard let derivedID = dataProcessor.uuid else {
+            return ""
+        }
+        udProcessor.saveUniqueUserID(derivedID)
+        return derivedID
     }
     
     var serverProcessor: AttributionServerProcessorProtocol?
@@ -19,6 +32,10 @@ public actor AttributionManager {
     var authorizationToken: AttributionServerToken!
     var facebookData: AttributionFacebookModel? = nil
     var appsflyerID: String? = nil
+    var appEnvironment: String? = nil
+    var doNotSellOrShare = false
+    private var adConsent: (isAdUserDataGranted: Bool, isAdPersonalizationGranted: Bool)? = nil
+    private var sendingConsent: AttributionConsentFields? = nil
     public var installError: Error? = nil
         
     fileprivate func validateToken(_ token: AttributionServerToken?) -> Bool {
@@ -35,55 +52,57 @@ public actor AttributionManager {
         return savedUserIDOrNil
     }
     
+    private func searchAdsFields() async -> AttributionInstallRequestModel.SAFields? {
+        guard let details = await dataProcessor.attributionDetails()?.details else {
+            return nil
+        }
+        return .init(data: details)
+    }
+    
     fileprivate func collectInstallData() async -> AttributionInstallRequestModel {
-        let attributionDetails:AttributionDetails? = await dataProcessor.attributionDetails()
+        let saFields = await searchAdsFields()
         
         let sdkVersion = dataProcessor.sdkVersion
         let osVersion = dataProcessor.osVersion
         let appVersion = dataProcessor.appVersion
-        let isTrackingEnabled = dataProcessor.isAdTrackingEnabled
-        let uuid = dataProcessor.uuid
-        let idfa = dataProcessor.idfa
+        let uuid = uniqueID
+        let tracking = currentTracking
         let idfv = dataProcessor.idfv
         let storeCountry = dataProcessor.storeCountry
-        
-        var saFields: AttributionInstallRequestModel.SAFields?
-        if let attributionDetails = attributionDetails {
-            if let details = attributionDetails.details {
-                saFields = AttributionInstallRequestModel.SAFields(data: details)
-            }else{
-                saFields = AttributionInstallRequestModel.SAFields(token: attributionDetails.attributionToken )
-            }
-        }
         
         var fbFields: AttributionInstallRequestModel.FBFields? = nil
         if let data = facebookData {
             fbFields = AttributionInstallRequestModel.FBFields(userId: data.fbUserId, userData: data.fbUserData, anonymousId: data.fbAnonId)
         }
         
-        var status: UInt? = nil
-        if #available(iOS 14.3, *) {
-            status = ATTrackingManager.trackingAuthorizationStatus.rawValue
-        }
-        
         let parameters = AttributionInstallRequestModel(userId: uuid,
-                                                        idfa: idfa,
+                                                        idfa: tracking.idfa,
                                                         idfv: idfv,
                                                         sdkVersion: sdkVersion,
                                                         osVersion: osVersion,
                                                         appVersion: appVersion,
-                                                        limitAdTracking: !isTrackingEnabled,
+                                                        limitAdTracking: tracking.limitAdTracking,
                                                         storeCountry: storeCountry,
                                                         appsflyerId: appsflyerID,
-                                                        iosATT: status,
-                                                        fb: fbFields, sa: saFields)
+                                                        iosATT: tracking.iosATT,
+                                                        environment: appEnvironment,
+                                                        fb: fbFields, sa: saFields,
+                                                        consent: currentConsent)
         return parameters
     }
     
+    private var currentTracking: (idfa: String?, limitAdTracking: Bool, iosATT: UInt) {
+        return (dataProcessor.idfa, !dataProcessor.isAdTrackingEnabled, ATTrackingManager.trackingAuthorizationStatus.rawValue)
+    }
+    
+    private var currentConsent: AttributionConsentFields? {
+        guard adConsent != nil || doNotSellOrShare else { return nil }
+        return AttributionConsentFields(adConsent: adConsent, doNotSellOrShare: doNotSellOrShare ? true : nil)
+    }
+    
     fileprivate func sendInstallData(_ data: AttributionInstallRequestModel, authToken: AttributionServerToken) async -> AttributionManagerResult? {
-        let result = await serverProcessor?.sendInstallAnalytics(parameters: data, authToken: authorizationToken, isBackgroundSession: false)// wait for timeout in case of no internet
-        let response = await handleSendInstallResponse(result?.dict, error: result?.error, parameters: data)
-        return response
+        let result = await serverProcessor?.sendInstallAnalytics(parameters: data, authToken: authorizationToken, isBackgroundSession: false)
+        return handleSendInstallResponse(result?.dict, error: result?.error, parameters: data)
     }
     
     fileprivate func checkAndSendPurchase(_ details: AttributionPurchaseModel) async {
@@ -97,15 +116,6 @@ public actor AttributionManager {
         await formAndSendPurchase(userId: userId, details: details)
     }
     
-    fileprivate func checkAndSendSavedPurchase(userId: String) async {
-        let savedDataOrNil = udProcessor.getPurchaseData()
-        guard let savedData = savedDataOrNil else{
-            return
-        }
-
-        await formAndSendPurchase(userId: userId, details: savedData)
-    }
-    
     fileprivate func formAndSendPurchase(userId: String, details: AttributionPurchaseModel) async {
         let subIdentifier = details.subscriptionIdentifier
         let price = details.price
@@ -115,7 +125,7 @@ public actor AttributionManager {
         let jws = details.jws
         let originalTransactionID = details.originalTransactionID
         let decodedTransaction = details.decodedTransaction
-        let uuid = dataProcessor.uuid
+        let uuid = uniqueID
         
         let introPrice = introductoryPrice ?? 0
         
@@ -137,7 +147,7 @@ public actor AttributionManager {
     }
     
     fileprivate func handleSendInstallResponse(_ response: [String: String]?, error: Error?,
-                                               parameters: AttributionInstallRequestModel) async -> AttributionManagerResult? {
+                                               parameters: AttributionInstallRequestModel) -> AttributionManagerResult? {
         guard error == nil else {
             self.installError = error
             udProcessor.saveInstallData(parameters)
@@ -169,7 +179,7 @@ public actor AttributionManager {
         udProcessor.saveInstallResult(attrResult)
         udProcessor.saveServerUserID(uuid)
         udProcessor.deleteSavedInstallData()
-        await checkAndSendSavedPurchase(userId: uuid)
+        installConsentDidReachServer(parameters.consent)
         
         return attrResult
     }
@@ -181,6 +191,68 @@ public actor AttributionManager {
         } else {
             udProcessor.savePurchaseData(details)
         }
+        checkAndSendAppTransaction()
+    }
+    
+    /// Not awaited by its callers: the purchase result for the Host app would otherwise wait for StoreKit and this request.
+    fileprivate func checkAndSendAppTransaction() {
+        guard udProcessor.getAppTransactionSent() == false,
+              udProcessor.getServerUserID() != nil,
+              let appsflyerID, appsflyerID.isEmpty == false,
+              let authorizationToken else {
+            return
+        }
+        
+        Task {
+            guard let appTransactionID = await dataProcessor.appTransactionID() else {
+                return
+            }
+            let parameters = AttributionAppTransactionRequestModel(appsflyerId: appsflyerID, appTransactionID: appTransactionID)
+            if await serverProcessor?.sendAppTransaction(parameters: parameters, authToken: authorizationToken) == true {
+                udProcessor.saveAppTransactionSent()
+            }
+        }
+    }
+    
+    /// One request at a time, so the server gets the values in the order they were saved.
+    /// Not awaited by its callers: without network the request waits for it.
+    fileprivate func sendSavedConsent() {
+        guard sendingConsent == nil,
+              validateInstallAttributed() != nil,
+              serverProcessor != nil,
+              let authorizationToken,
+              let appsflyerID, appsflyerID.isEmpty == false,
+              let consent = udProcessor.getConsentData() else {
+            return
+        }
+        
+        sendingConsent = consent
+        let parameters = AttributionConsentRequestModel(appsflyerId: appsflyerID, consent: consent)
+        Task {
+            let isDelivered = await serverProcessor?.sendConsent(parameters: parameters, authToken: authorizationToken) ?? false
+            consentRequestDidEnd(isDelivered: isDelivered)
+        }
+    }
+    
+    fileprivate func consentRequestDidEnd(isDelivered: Bool) {
+        let sentConsent = sendingConsent
+        sendingConsent = nil
+        
+        if udProcessor.getConsentData() != sentConsent {
+            sendSavedConsent()
+        } else if isDelivered {
+            udProcessor.deleteSavedConsentData()
+        }
+    }
+    
+    fileprivate func installConsentDidReachServer(_ consent: AttributionConsentFields?) {
+        guard sendingConsent == nil else { return }
+        
+        if udProcessor.getConsentData() == consent {
+            udProcessor.deleteSavedConsentData()
+        } else {
+            sendSavedConsent()
+        }
     }
     
     fileprivate func getCorrectUUID() -> String {
@@ -189,7 +261,7 @@ public actor AttributionManager {
             let status = ATTrackingManager.trackingAuthorizationStatus
             if status == .authorized {
                 let idfaOrNil = dataProcessor.idfa
-                let uuid = dataProcessor.uuid
+                let uuid = uniqueID
                 result = idfaOrNil ?? uuid
             } else {
                 if let savedGeneratedUUID = udProcessor.getGeneratedToken() {
@@ -203,7 +275,7 @@ public actor AttributionManager {
             }
         } else {
             let idfaOrNil = dataProcessor.idfa
-            let uuid = dataProcessor.uuid
+            let uuid = uniqueID
             result = idfaOrNil ?? uuid
         }
         
@@ -211,7 +283,7 @@ public actor AttributionManager {
     }
     
     fileprivate func sendFCMToken(userId: String, fcmToken: String, localization: String, completion: @escaping (Bool) -> Void) {
-        let parameters = FCMTokenRequestModel(userId: userId, fcmToken: fcmToken, localization: localization)
+        let parameters = FCMTokenRequestModel(userId: userId, fcmToken: fcmToken, localization: localization, environment: appEnvironment)
         
         serverProcessor?.sendFCMToken(parameters: parameters,
                                    authToken: authorizationToken,
@@ -252,6 +324,9 @@ extension AttributionManager: AttributionManagerProtocol {
     public func configure(config: AttributionConfigData) async {
         self.facebookData = config.facebookData
         self.appsflyerID = config.appsflyerID
+        self.appEnvironment = config.appEnvironment
+        doNotSellOrShare = config.doNotSellOrShare
+        adConsent = config.adConsent
         authorizationToken = config.authToken
         
         serverProcessor = AttributionServerProcessor(installServerURLPath: config.installServerURLPath,
@@ -270,25 +345,54 @@ extension AttributionManager: AttributionManagerProtocol {
     }
     
     public func syncOnAppStart() async -> AttributionManagerResult? {
+        await syncOnAppStart(onInstallCompleted: { _ in })
+    }
+    
+    /// Calls `onInstallCompleted` once on every path, before a saved purchase is sent, so the attribution update does not wait for it.
+    package func syncOnAppStart(onInstallCompleted: @Sendable (Error?) async -> Void) async -> AttributionManagerResult? {
         guard validateToken(authorizationToken) else {
-            assertionFailure("AttributionManager error: Auth token not found")
+            await onInstallCompleted(installError)
             return nil
         }
         
-        guard let userID = validateInstallAttributed() else {
-            
-            let installData: AttributionInstallRequestModel
+        var installResult: AttributionManagerResult? = nil
+        var userID = validateInstallAttributed()
+        let wasRegistered = userID != nil
+        if userID == nil {
+            var installData: AttributionInstallRequestModel
             if let savedInstallData = udProcessor.getInstallData() {
                 installData = savedInstallData
+                // A missing token prevents registration; an expired one loses ASA attribution.
+                if let saFields = await searchAdsFields() {
+                    installData.sa = saFields
+                }
+                // Read consent and ATT just before sending. Both can change while waiting for the token.
+                installData.consent = currentConsent
+                let tracking = currentTracking
+                installData.idfa = tracking.idfa
+                installData.limitAdTracking = tracking.limitAdTracking
+                installData.iosATT = tracking.iosATT
             } else {
                 installData = await collectInstallData()
             }
-            let data = await sendInstallData(installData, authToken: authorizationToken)
-            return data
+            installResult = await sendInstallData(installData, authToken: authorizationToken)
+            userID = installResult?.userUUID
         }
         
-        await checkAndSendSavedPurchase(userId: userID)
-        return nil
+        // Read before the callback: a concurrent purchase can clear the saved purchase during it.
+        let savedPurchase = udProcessor.getPurchaseData()
+        await onInstallCompleted(installError)
+        
+        // Before the saved purchase is sent, so the request does not wait for the purchase response; the purchase send checks again when it ends.
+        checkAndSendAppTransaction()
+        // A new install already handled its consent in `handleSendInstallResponse`.
+        if wasRegistered {
+            sendSavedConsent()
+        }
+        if let userID, let savedPurchase {
+            await formAndSendPurchase(userId: userID, details: savedPurchase)
+        }
+        return installResult
     }
     
     public func syncPurchase(data: AttributionPurchaseModel) async {
@@ -298,6 +402,22 @@ extension AttributionManager: AttributionManagerProtocol {
         }
         
         await checkAndSendPurchase(data)
+    }
+    
+    /// A request only on a change, so a user who never turned Do Not Sell on sends no Do Not Sell field.
+    package func setDoNotSellOrShare(_ isOn: Bool) {
+        guard doNotSellOrShare != isOn else { return }
+        doNotSellOrShare = isOn
+        udProcessor.saveConsentData(AttributionConsentFields(adConsent: adConsent, doNotSellOrShare: isOn))
+        sendSavedConsent()
+    }
+    
+    package func setAdConsent(isAdUserDataGranted: Bool, isAdPersonalizationGranted: Bool) {
+        adConsent = (isAdUserDataGranted, isAdPersonalizationGranted)
+        // Replaces the queued value, so a Do Not Sell value not delivered yet goes with the answer.
+        let doNotSell = doNotSellOrShare ? true : udProcessor.getConsentData()?.doNotSellOrShare
+        udProcessor.saveConsentData(AttributionConsentFields(adConsent: adConsent, doNotSellOrShare: doNotSell))
+        sendSavedConsent()
     }
     
 }

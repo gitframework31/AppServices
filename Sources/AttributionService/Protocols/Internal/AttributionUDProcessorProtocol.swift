@@ -2,6 +2,9 @@
 import Foundation
 
 internal protocol AttributionUDProcessorProtocol {
+    func getUniqueUserID() -> String?
+    func saveUniqueUserID(_ id: String)
+
     func getInstallData() -> AttributionInstallRequestModel?
     func saveInstallData(_ data: AttributionInstallRequestModel)
     func deleteSavedInstallData()
@@ -18,6 +21,13 @@ internal protocol AttributionUDProcessorProtocol {
 
     func getServerUserID() -> AttributionUserUUID?
     func saveServerUserID(_ id: AttributionUserUUID)
+    
+    func getAppTransactionSent() -> Bool
+    func saveAppTransactionSent()
+
+    func getConsentData() -> AttributionConsentFields?
+    func saveConsentData(_ data: AttributionConsentFields)
+    func deleteSavedConsentData()
     
     func getFCMToken() -> String?
     func saveFCMToken(_ token: String)
